@@ -1,16 +1,18 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { ChevronLeft, ChevronRight, ClipboardPaste, Copy, LoaderCircle, Pause, Play, Plus, RefreshCw, SkipBack, Trash2, Volume2, VolumeX, Zap } from "lucide-react"
+import { Check, ChevronLeft, ChevronRight, ClipboardPaste, Copy, Pencil, Plus, Tag, Trash2 } from "lucide-react"
 import { convertFileSrc } from "@tauri-apps/api/core"
 import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { Slider } from "@/components/ui/slider"
 import { Textarea } from "@/components/ui/textarea"
 import { BookCover } from "@/components/BookCover"
 import { Hint, InlineRename } from "@/components/inline"
 import { ErrorDialog } from "@/components/dialogs"
+import { PromptDialog } from "@/components/PromptDialog"
+import { usePlayer } from "@/lib/player"
+import { useTheme } from "@/lib/theme"
 import { useLibrary } from "@/lib/store"
-import { activeUnit, fmtTime, READER_FONTS } from "@/lib/story"
+import { activeUnit, highlightCss, PAPER_GRAIN_URI, READER_FONTS } from "@/lib/story"
 import type { SentenceUnit } from "@/lib/store"
 import { synthesizeAndSavePage } from "@/lib/ttsEngine"
 import { api, type Word } from "@/lib/api"
@@ -32,6 +34,7 @@ export function ReaderView({
     pages,
     settings,
     dataRoot,
+    modelReady,
     addPage,
     updatePageText,
     updatePageTitle,
@@ -39,21 +42,25 @@ export function ReaderView({
     getSentences,
     refresh,
   } = useLibrary()
+  const player = usePlayer()
+  const { resolvedTheme } = useTheme()
   const book = books.find((b) => b.id === view.bookId)
   const chapter = chapters.find((c) => c.id === view.chapterId)
   const page = pages.find((p) => p.id === view.pageId)
 
-  const audioRef = useRef<HTMLAudioElement | null>(null)
   const resumePos = useRef(0)
+  /** The audio file the global player currently points at (dedupe reloads). */
+  const loadedPathRef = useRef("")
+  /** Where a Regenerate should resume on the fresh file (no auto-play). */
+  const regenResumeRef = useRef(0)
   const goNextRef = useRef<() => void>(() => {})
   const autoAdvanceRef = useRef<() => void>(() => {})
   const [words, setWords] = useState<Word[]>([])
-  const [time, setTime] = useState(0)
-  const [audioDuration, setAudioDuration] = useState(0)
-  const [playing, setPlaying] = useState(false)
+  /** Imperative playback clock: updated per frame by the rAF loop; `active`
+   * state only advances when the active unit CHANGES (never per frame). */
+  const timeRef = useRef(0)
+  const [active, setActive] = useState(-1)
   const [generating, setGenerating] = useState(false)
-  const [volume, setVolume] = useState(1)
-  const [muted, setMuted] = useState(false)
   const [genProgress, setGenProgress] = useState("")
   /** Audio file on disk vanished (status ready but load failed) -> fall back to Generate. */
   const [audioMissing, setAudioMissing] = useState(false)
@@ -65,9 +72,10 @@ export function ReaderView({
   const [wantPlay, setWantPlay] = useState(false)
   const draftDirty = useRef(false)
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const genTimer = useRef<ReturnType<typeof setInterval> | null>(null)
+  const [promptOpen, setPromptOpen] = useState(false)
 
   const ready = page?.status === "ready" && !!page.audio_path && !audioMissing
-  const duration = audioDuration || (words.length ? words[words.length - 1].end : 0) || page?.duration || 0
 
   // Missing node (deleted while open) -> leave the reader.
   useEffect(() => {
@@ -89,8 +97,7 @@ export function ReaderView({
     setDraft((prev) => (prev === page.text ? prev : page.text))
   }, [page, editing, draft])
 
-  // Consume cross-navigation intent on mount: play a generated page, or
-  // auto-generate a draft page with text (then auto-play via wantPlay).
+  // Cross-navigation intent: play a generated page, or auto-generate a draft.
   useEffect(() => {
     if (pendingAuto === "play") {
       pendingAuto = null
@@ -103,35 +110,60 @@ export function ReaderView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  // Start playback as soon as audio is ready and playback was requested.
+  // The global player owns the audio element: when this page's audio file is
+  // (re)loaded, point the player at it. wantPlay decides autoplay; the ref stores
+  // where a regenerate should resume. Same path = no reload (playback continues).
   useEffect(() => {
-    if (!ready || !wantPlay) return
+    if (!ready || !page?.audio_path || !book || !chapter) return
+    if (loadedPathRef.current === page.audio_path) return
+    loadedPathRef.current = page.audio_path
+    const autoplay = wantPlay
     setWantPlay(false)
-    audioRef.current?.play().catch((err: unknown) => setError(String(err)))
-  }, [ready, wantPlay])
+    const at = autoplay ? 0 : regenResumeRef.current || resumePos.current
+    regenResumeRef.current = 0
+    player.load(
+      {
+        bookId: book.id,
+        pageId: page.id,
+        chapterId: chapter.id,
+        title: page.title,
+        bookTitle: book.title,
+        ready: true,
+        audioPath: page.audio_path,
+      },
+      { autoplay, at },
+    )
+  }, [page?.id, page?.audio_path, ready])
 
-  // Apply player volume to the audio element (media props are not reactive in React).
+  // Smooth karaoke tracking, imperative: time lives in a ref; React state only
+  // updates when the ACTIVE UNIT changes (~2-4x/s), never per frame - a per-frame
+  // setState re-rendered the whole 1000+-span reading column 60x/s.
   useEffect(() => {
-    if (audioRef.current) {
-      audioRef.current.volume = muted ? 0 : volume
-      audioRef.current.muted = muted
-    }
-  }, [volume, muted, ready])
-
-  // Smooth karaoke tracking: `timeupdate` fires only ~4x/s (short words get skipped),
-  // so while playing we sample currentTime every animation frame instead.
-  useEffect(() => {
-    if (!playing) return
+    if (!player.playing) return
     let raf = 0
     const tick = () => {
-      const a = audioRef.current
-      if (a) setTime(a.currentTime)
+      const a = player.el()
+      if (a) timeRef.current = a.currentTime
+      syncActiveRef.current()
       positionOverlayRef.current()
       raf = requestAnimationFrame(tick)
     }
     raf = requestAnimationFrame(tick)
     return () => cancelAnimationFrame(raf)
-  }, [playing])
+  }, [player.playing, player])
+
+  // Bar seeks (also while paused) fire `seeked` on the element - resync here.
+  useEffect(() => {
+    const a = player.el()
+    if (!a) return
+    const onSeeked = () => {
+      timeRef.current = a.currentTime
+      syncActiveRef.current()
+      positionOverlayRef.current()
+    }
+    a.addEventListener("seeked", onSeeked)
+    return () => a.removeEventListener("seeked", onSeeked)
+  }, [player])
 
   const readerFontStack = READER_FONTS[settings.readerFontFamily]?.stack ?? READER_FONTS.georgia.stack
 
@@ -169,13 +201,17 @@ export function ReaderView({
       )
   }
 
-  // Load karaoke units for the current page.
+  // Load karaoke units for the current page: words + sentences in ONE pass so
+  // the heavy reading column renders ONCE per open, not once per fetch.
+  const [sentences, setSentences] = useState<SentenceUnit[]>([])
   useEffect(() => {
     if (!page || !ready) return
     let live = true
-    getWords(page.id)
-      .then((w) => {
-        if (live) setWords(w)
+    Promise.all([getWords(page.id), getSentences(page.id)])
+      .then(([w, s]) => {
+        if (!live) return
+        setWords(w)
+        setSentences(s)
       })
       .catch((err: unknown) => {
         if (live) setError(err instanceof Error ? err.message : String(err))
@@ -183,19 +219,45 @@ export function ReaderView({
     return () => {
       live = false
     }
-  }, [page, ready, getWords])
+  }, [page, ready, getWords, getSentences])
 
   // Resume: chapter-level progress applies when it points at this page.
+  // GUARD: if the global player is already playing THIS file, never poke the
+  // element - applying a stale saved position (up to 2s+ old) makes the audio
+  // jump backwards and repeat words. Resume only applies to not-yet-loaded files.
   useEffect(() => {
-    if (!chapter || !page || !ready) return
+    if (!chapter || !page || !ready || !book || !page.audio_path) return
     let live = true
+    const audioPath = page.audio_path
     api
       .getProgress(chapter.id)
       .then((progress) => {
-        if (live && progress && progress.page_id === page.id) {
-          resumePos.current = progress.position
-          if (audioRef.current) audioRef.current.currentTime = progress.position
-          setTime(progress.position)
+        if (!live || !progress || progress.page_id !== page.id) return
+        resumePos.current = progress.position
+        timeRef.current = progress.position
+        syncActiveRef.current()
+        positionOverlayRef.current()
+        const a = player.el()
+        if (!a) return
+        const samePlaying = loadedPathRef.current === audioPath && player.playing
+        if (samePlaying) return // playback is ahead of the saved position - leave it
+        if (loadedPathRef.current !== audioPath) {
+          // file not loaded yet: (re)load it at the saved position
+          loadedPathRef.current = audioPath
+          player.load(
+            {
+              bookId: book.id,
+              pageId: page.id,
+              chapterId: chapter.id,
+              title: page.title,
+              bookTitle: book.title,
+              ready: true,
+              audioPath,
+            },
+            { autoplay: false, at: progress.position },
+          )
+        } else {
+          a.currentTime = progress.position
         }
       })
       .catch((err: unknown) => {
@@ -206,9 +268,9 @@ export function ReaderView({
     }
   }, [chapter, page, ready])
 
-  // Autosave text edits (2s debounce) while in draft mode.
+  // Autosave text edits (2s debounce) - draft pages and EDITED ready pages.
   useEffect(() => {
-    if (!page || ready) return
+    if (!page) return
     const t = setTimeout(() => {
       if (!draftDirty.current) return
       draftDirty.current = false
@@ -219,43 +281,12 @@ export function ReaderView({
     return () => clearTimeout(t)
   }, [draft, page, ready, updatePageText])
 
-  // Autosave playback position every 2s while playing.
-  useEffect(() => {
-    if (!chapter || !page || !playing) return
-    const iv = setInterval(() => {
-      const t = audioRef.current?.currentTime
-      if (t != null) api.saveProgress(chapter.id, page.id, t).catch(() => {})
-    }, 2000)
-    return () => clearInterval(iv)
-  }, [chapter, page, playing])
-
-  // Save position once more when leaving the reader.
-  useEffect(() => {
-    return () => {
-      const t = audioRef.current?.currentTime
-      if (chapter && page && t != null) {
-        api.saveProgress(chapter.id, page.id, t).catch(() => {})
-      }
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [view.pageId])
+  // Playback position is saved every 2s by the global player while playing.
 
   // Highlight granularity: the engine returns REAL per-word timestamps plus
   // pre-grouped sentence units (computed server-side from the same timings).
   // Word mode maps words directly; sentence mode maps the engine's sentence units.
-  const [sentences, setSentences] = useState<SentenceUnit[]>([])
-  useEffect(() => {
-    if (!page || !ready) return
-    let live = true
-    getSentences(page.id)
-      .then((s) => {
-        if (live) setSentences(s)
-      })
-      .catch(() => {})
-    return () => {
-      live = false
-    }
-  }, [page, ready, getSentences])
+  // (words + sentences load together in the combined effect above)
 
   const displayUnits = useMemo(() => {
     if (!page) return []
@@ -292,8 +323,6 @@ export function ReaderView({
     return out
   }, [page, words, sentences, settings.readerHighlight])
 
-  const active = useMemo(() => activeUnit(displayUnits, time), [displayUnits, time])
-
   // Sliding highlight (word mode): one overlay element glides behind the active
   // word, sized to its measured rect - never blinking off between words.
   const overlayRef = useRef<HTMLDivElement | null>(null)
@@ -312,18 +341,101 @@ export function ReaderView({
   const positionOverlayRef = useRef(positionOverlay)
   positionOverlayRef.current = positionOverlay
 
+  // Advance the active unit ONLY when it changes: React re-renders ~2-4x/s
+  // (per word/sentence) instead of 60x/s; the overlay glides imperatively.
+  const syncActive = useCallback(() => {
+    const idx = activeUnit(displayUnits, timeRef.current)
+    if (idx !== activeRef.current) {
+      activeRef.current = idx
+      setActive(idx)
+    }
+  }, [displayUnits])
+  const syncActiveRef = useRef(syncActive)
+  syncActiveRef.current = syncActive
+
   // Reposition on seek / page change / mode change; the rAF loop covers playback.
   useEffect(() => {
     positionOverlayRef.current()
   }, [active, ready])
 
+  // Register global-player hooks while the reader is open: auto-advance at the
+  // end of audio, and the missing-file fallback (status ready but file gone).
+  useEffect(() => {
+    player.onEnded(() => autoAdvanceRef.current())
+    player.onError((msg) => {
+      setAudioMissing(true)
+      setError(msg)
+    })
+    return () => {
+      player.onEnded(null)
+      player.onError(null)
+    }
+  }, [player])
+
+  // Publish page metadata (title/ready) so the shared bar renders the truth.
+  useEffect(() => {
+    if (!page || !book || !chapter) return
+    player.setPageInfo({
+      bookId: book.id,
+      pageId: page.id,
+      chapterId: chapter.id,
+      title: page.title,
+      bookTitle: book.title,
+      ready: ready && !audioMissing,
+      audioPath: page.audio_path ?? null,
+    })
+  }, [page, book, chapter, ready, audioMissing, player])
+
+  // Publish the generate controls: CTA (no engine), Generate (draft), Regenerate (ready).
+  // Deduped: unchanged publications must not churn the provider ctx per keystroke.
+  const lastGenPub = useRef("")
+  const generateRef = useRef<(autoPlay?: boolean) => Promise<void>>(async () => {})
+  useEffect(() => {
+    if (!page || !book) return
+    const hasText = (ready ? page.text : draft).trim().length > 0
+    const mode: "generate" | "regenerate" | "cta" = !modelReady
+      ? "cta"
+      : ready && !audioMissing
+        ? "regenerate"
+        : "generate"
+    const key = `${mode}|${generating}|${genProgress}|${mode === "generate" && !hasText}`
+    if (key === lastGenPub.current) return
+    lastGenPub.current = key
+    if (mode === "cta") {
+      player.setGen({ generating: false, progress: "", modelReady, mode, run: () => {} })
+      return
+    }
+    player.setGen({
+      generating,
+      progress: genProgress,
+      modelReady,
+      mode,
+      disabled: mode === "generate" && !hasText,
+      hint: mode === "generate" && !hasText ? "Write some text first to narrate this page" : undefined,
+      run: () => {
+        // Read the LATEST generate through a ref - the dedupe above can skip
+        // re-publishing, so a stale closure must never synthesize old text.
+        generateRef.current(mode === "generate").catch((err: unknown) =>
+          setError(err instanceof Error ? err.message : String(err)),
+        )
+      },
+    })
+    return () => {
+      // The cleanup nulls the published state; a later re-run with the SAME key
+      // must still re-publish, or the Regenerate button disappears forever.
+      lastGenPub.current = ""
+      player.setGen(null)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [generating, genProgress, modelReady, ready, audioMissing, page?.id, draft, page?.text])
+
   // Autoscroll active sentence to center while playing.
   useEffect(() => {
-    if (!playing || active < 0) return
+    if (!player.playing || active < 0) return
     document
       .getElementById(`sent-${active}`)
       ?.scrollIntoView({ block: "center", behavior: "smooth" })
-  }, [active, playing])
+  }, [active, player.playing])
 
   // Flat page list for prev/next navigation.
   const flat = useMemo(() => {
@@ -401,16 +513,28 @@ export function ReaderView({
   goNextRef.current = goNext
   autoAdvanceRef.current = autoAdvance
 
-  const generate = async () => {
+  const generate = async (autoPlay = true) => {
     if (!book || !chapter || !page || !dataRoot) return
     const text = !ready && draftDirty.current ? draft : page.text
+    // Regenerate keeps the listening position on the fresh file (no auto-play):
+    // the load effect consumes regenResumeRef when the new audio_path lands.
+    if (!autoPlay) {
+      const a = player.el()
+      regenResumeRef.current = a?.currentTime ?? 0
+    }
     try {
       if (!text.trim()) {
         throw new Error("Page text is empty. Paste a story before generating.")
       }
       setGenerating(true)
-      setGenProgress("")
-      setWantPlay(true)
+      setGenProgress("Synthesizing... 0s")
+      if (autoPlay) setWantPlay(true)
+      if (genTimer.current) clearInterval(genTimer.current)
+      const started = Date.now()
+      genTimer.current = setInterval(
+        () => setGenProgress(`Synthesizing... ${Math.floor((Date.now() - started) / 1000)}s`),
+        1000,
+      )
       if (draftDirty.current) {
         await updatePageText(page.id, text)
         draftDirty.current = false
@@ -422,18 +546,26 @@ export function ReaderView({
         dataRoot,
         settings.voice,
         settings.speed,
-        (done, total) => setGenProgress(`Synthesizing sentence ${done}/${total}`),
       )
       setWords(units)
       setAudioMissing(false)
       await refresh()
+      // Position restore (regenerate) is handled by the player load effect via
+      // regenResumeRef; no manual element pokes here.
     } catch (err) {
       setWantPlay(false)
       setError(err instanceof Error ? err.message : String(err))
     } finally {
+      if (genTimer.current) {
+        clearInterval(genTimer.current)
+        genTimer.current = null
+      }
       setGenerating(false)
     }
   }
+  // Assign AFTER the definition: the gen publication's run closure reads this
+  // ref, and it must point at the real function before the first call.
+  generateRef.current = generate
 
   const copy = () => {
     if (!page) return
@@ -441,19 +573,6 @@ export function ReaderView({
     setToast("Copied to clipboard")
     if (toastTimer.current) clearTimeout(toastTimer.current)
     toastTimer.current = setTimeout(() => setToast(""), 1400)
-  }
-
-  const togglePlay = () => {
-    const audio = audioRef.current
-    if (!audio) return
-    if (audio.paused) audio.play().catch((err: unknown) => setError(String(err)))
-    else audio.pause()
-  }
-
-  const seek = (t: number) => {
-    const audio = audioRef.current
-    setTime(t)
-    if (audio) audio.currentTime = t
   }
 
   if (!book || !chapter || !page) return null
@@ -479,8 +598,26 @@ export function ReaderView({
     }
   }
 
+  // Karaoke highlight follows the GLOBAL theme color (not a separate setting):
+  // rendered translucent per the user's opacity slider; without a theme color
+  // the theme-default pastels apply.
+  const hlVar = highlightCss(settings.themeColor, resolvedTheme === "dark", settings.highlightOpacity)
+  const paper = resolvedTheme === "dark" ? settings.pageBgDark : settings.pageBgLight
+  // Pattern image + book-grain overlay over the reading paper.
+  const paperStyle = {
+    ...(paper ? { backgroundColor: paper } : {}),
+    ...(settings.pagePatternPath
+      ? {
+          backgroundImage: `url("${convertFileSrc(settings.pagePatternPath)}")`,
+          backgroundRepeat: "repeat",
+          backgroundSize: `${settings.pagePatternSize}px auto`,
+        }
+      : {}),
+  } as React.CSSProperties
+  const hlVarStyle = { "--hst-hl": hlVar } as React.CSSProperties
+
   return (
-    <div className="relative flex h-full flex-col">
+    <div className="relative flex h-full flex-col" style={hlVarStyle}>
       <div className="flex shrink-0 items-center gap-3 border-b px-6 py-3">
         {chapter.cover_path ? (
           <img
@@ -573,6 +710,38 @@ export function ReaderView({
               <Plus />
             </Button>
           </Hint>
+          <Hint label="Page illustration prompt">
+            <Button
+              variant="ghost"
+              size="icon"
+              className="rounded-full"
+              onClick={() => setPromptOpen(true)}
+            >
+              <Tag />
+            </Button>
+          </Hint>
+          <Hint label="Copy page text">
+            <Button variant="ghost" size="icon" className="rounded-full" onClick={copy}>
+              <Copy />
+            </Button>
+          </Hint>
+          {ready && !editing && (
+            <Hint label="Edit page text (narration is kept; Regenerate realigns it)">
+              <Button
+                variant="ghost"
+                size="icon"
+                className="rounded-full"
+                onClick={() => {
+                  if (!page) return
+                  draftDirty.current = true
+                  setDraft(page.text)
+                  setEditing(true)
+                }}
+              >
+                <Pencil />
+              </Button>
+            </Hint>
+          )}
           <div className="mx-1 h-5 w-px shrink-0 bg-border" />
           <Hint label="Paste from clipboard">
             <Button variant="ghost" size="icon" className="rounded-full" onClick={pasteFromClipboard}>
@@ -592,14 +761,15 @@ export function ReaderView({
         </div>
       </div>
 
-      {ready ? (
-        <div className="relative flex-1 overflow-y-auto px-6 py-10 sm:px-14">
+      {ready && !editing ? (
+        <div className="relative flex-1 min-h-0">
+          <div className="h-full overflow-y-auto px-6 py-10 sm:px-14" style={paperStyle}>
           <div className="relative isolate mx-auto max-w-[680px]">
             {settings.readerHighlight === "word" && (
               <div
                 ref={overlayRef}
                 aria-hidden
-                className="pointer-events-none absolute z-[-1] rounded bg-yellow-200 opacity-0 dark:bg-yellow-300/25"
+                className="pointer-events-none absolute z-[-1] rounded bg-[var(--hst-hl)] opacity-0"
                 style={{ transition: "transform 110ms ease-out, width 110ms ease-out, height 110ms ease-out, opacity 150ms ease-out" }}
               />
             )}
@@ -625,7 +795,7 @@ export function ReaderView({
                     // span keeps only its padding. Sentence mode keeps span colors.
                     settings.readerHighlight !== "word" &&
                       seg.unit === active &&
-                      "bg-yellow-200 text-foreground dark:bg-yellow-300/25 dark:text-foreground",
+                      "bg-[var(--hst-hl)] text-foreground",
                   )}
                 >
                   {seg.text}
@@ -634,11 +804,23 @@ export function ReaderView({
             )}
             </p>
           </div>
+          </div>
+          {settings.pageGrain > 0 && (
+            <div
+              aria-hidden
+              className="pointer-events-none absolute inset-0 z-10"
+              style={{
+                backgroundImage: PAPER_GRAIN_URI,
+                opacity: (settings.pageGrain / 100) * 0.55,
+                mixBlendMode: "multiply",
+              }}
+            />
+          )}
         </div>
       ) : (
-        <div className="flex-1 overflow-y-auto px-6 py-10">
-          <div className="mx-auto max-w-[680px]">
-            {!draft.trim() && !editing ? (
+        <div className="relative flex-1 min-h-0">
+          <div className="h-full overflow-y-auto px-6 py-10" style={paperStyle}>
+            {!draft.trim() && !editing && !ready ? (
               <div className="mt-20 text-center">
                 <p className="font-serif text-base italic text-muted-foreground/80">
                   This page is empty. Paste your story or start writing.
@@ -663,23 +845,43 @@ export function ReaderView({
                 </div>
               </div>
             ) : editing ? (
-              <Textarea
-                autoFocus
-                value={draft}
-                onChange={(e) => {
-                  draftDirty.current = true
-                  setDraft(e.target.value)
-                }}
-                onBlur={() => setEditing(false)}
-                placeholder="Start writing..."
-                className="min-h-[55vh] resize-none border-0 bg-transparent p-0 font-serif shadow-none focus-visible:ring-0"
-                style={{
-                  fontFamily: readerFontStack,
-                  fontSize: settings.readerFontSize,
-                  lineHeight: settings.readerLineHeight,
-                  letterSpacing: `${settings.readerLetterSpacing}px`,
-                }}
-              />
+              <>
+                <div className="mb-2 flex justify-end">
+                  <Button
+                    size="sm"
+                    className="rounded-full"
+                    onClick={() => {
+                      setEditing(false)
+                      // Save immediately - "done" must not wait for the 2s autosave.
+                      if (page && draftDirty.current) {
+                        draftDirty.current = false
+                        updatePageText(page.id, draft).catch((err: unknown) =>
+                          setError(err instanceof Error ? err.message : String(err)),
+                        )
+                      }
+                    }}
+                  >
+                    <Check /> Done editing
+                  </Button>
+                </div>
+                <Textarea
+                  autoFocus
+                  value={draft}
+                  onChange={(e) => {
+                    draftDirty.current = true
+                    setDraft(e.target.value)
+                  }}
+                  onBlur={() => setEditing(false)}
+                  placeholder="Start writing..."
+                  className="min-h-[55vh] resize-none border-0 bg-transparent p-0 font-serif shadow-none focus-visible:ring-0"
+                  style={{
+                    fontFamily: readerFontStack,
+                    fontSize: settings.readerFontSize,
+                    lineHeight: settings.readerLineHeight,
+                    letterSpacing: `${settings.readerLetterSpacing}px`,
+                  }}
+                />
+              </>
             ) : (
               <p
                 className="cursor-text whitespace-pre-wrap text-justify text-foreground/90"
@@ -696,166 +898,22 @@ export function ReaderView({
               </p>
             )}
           </div>
+          {settings.pageGrain > 0 && (
+            <div
+              aria-hidden
+              className="pointer-events-none absolute inset-0 z-10"
+              style={{
+                backgroundImage: PAPER_GRAIN_URI,
+                opacity: (settings.pageGrain / 100) * 0.55,
+                mixBlendMode: "multiply",
+              }}
+            />
+          )}
         </div>
       )}
 
-      {/* Player bar (sticky bottom): generate-or-player. */}
-      <div className="flex shrink-0 items-center gap-3 border-t bg-card px-6 py-3">
-        {ready ? (
-          <>
-            <Hint label="Previous page">
-              <Button
-                variant="ghost"
-                size="icon"
-                className="rounded-full"
-                disabled={!prev}
-                onClick={goPrev}
-              >
-                <ChevronLeft />
-              </Button>
-            </Hint>
-            <Hint label="Skip to start">
-              <Button
-                variant="ghost"
-                size="icon"
-                className="rounded-full"
-                onClick={() => seek(0)}
-              >
-                <SkipBack />
-              </Button>
-            </Hint>
-            <Hint label={playing ? "Pause" : "Play"}>
-              <Button
-                size="icon"
-                className="size-10 rounded-full"
-                onClick={togglePlay}
-              >
-                {playing ? <Pause /> : <Play />}
-              </Button>
-            </Hint>
-            <Hint label="Next page">
-              <Button
-                variant="ghost"
-                size="icon"
-                className="rounded-full"
-                onClick={goNext}
-              >
-                <ChevronRight />
-              </Button>
-            </Hint>
-            <Slider
-              className="flex-1"
-              min={0}
-              max={Math.max(duration, 0.1)}
-              step={0.1}
-              value={[Math.min(time, duration)]}
-              onValueChange={([v]) => seek(v)}
-            />
-            <span className="min-w-20 shrink-0 text-center text-xs tabular-nums text-muted-foreground">
-              {fmtTime(time)} / {fmtTime(duration)}
-            </span>
-            {generating && genProgress && (
-              <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
-                {genProgress}
-              </span>
-            )}
-            <Hint label={muted ? "Unmute" : "Mute"}>
-              <Button
-                variant="ghost"
-                size="icon"
-                className="rounded-full"
-                onClick={() => setMuted((m) => !m)}
-              >
-                {muted ? <VolumeX /> : <Volume2 />}
-              </Button>
-            </Hint>
-            <div className="w-20 shrink-0">
-              <Slider
-                min={0}
-                max={1}
-                step={0.05}
-                value={[muted ? 0 : volume]}
-                onValueChange={([v]) => {
-                  setMuted(false)
-                  setVolume(v)
-                }}
-              />
-            </div>
-            <Hint label="Copy page text">
-              <Button
-                variant="ghost"
-                size="icon"
-                className="rounded-full"
-                onClick={copy}
-              >
-                <Copy />
-              </Button>
-            </Hint>
-            <Hint label="Regenerate audio">
-              <Button
-                variant="ghost"
-                size="icon"
-                className="rounded-full"
-                disabled={generating}
-                onClick={() => {
-                  generate().catch((err: unknown) =>
-                    setError(err instanceof Error ? err.message : String(err)),
-                  )
-                }}
-              >
-                {generating ? <LoaderCircle className="animate-spin" /> : <RefreshCw />}
-              </Button>
-            </Hint>
-            <audio
-              ref={audioRef}
-              src={convertFileSrc(page.audio_path as string)}
-              preload="metadata"
-              onLoadedMetadata={(e) => {
-                const el = e.currentTarget
-                setAudioDuration(el.duration || 0)
-                if (resumePos.current > 0) {
-                  el.currentTime = resumePos.current
-                  setTime(resumePos.current)
-                }
-              }}
-              onTimeUpdate={(e) => setTime(e.currentTarget.currentTime)}
-              onPlay={() => setPlaying(true)}
-              onPause={() => setPlaying(false)}
-              onEnded={() => {
-                setPlaying(false)
-                autoAdvanceRef.current()
-              }}
-              onError={() => {
-                // File gone from disk: treat the page as un-narrated (Generate bar returns).
-                setAudioMissing(true)
-                setError(`Audio file not found: ${page.audio_path ?? "(missing audio path)"}`)
-              }}
-            />
-          </>
-        ) : (
-          <>
-            <Button
-              size="lg"
-              className="h-10 gap-2 rounded-full px-6"
-              disabled={generating}
-              onClick={() => {
-                generate().catch((err: unknown) =>
-                  setError(err instanceof Error ? err.message : String(err)),
-                )
-              }}
-            >
-              {generating ? <LoaderCircle className="animate-spin" /> : <Zap />} Generate
-            </Button>
-            {generating && genProgress && (
-              <span className="truncate text-xs text-muted-foreground">{genProgress}</span>
-            )}
-            <span className="ml-auto shrink-0 text-xs tabular-nums text-muted-foreground">
-              0:00 / 0:00
-            </span>
-          </>
-        )}
-      </div>
-
+      {/* The player bar lives in the shell (never unmounts) - the reader only
+          publishes its generate state to it. */}
       <div
         className={cn(
           "pointer-events-none fixed bottom-20 right-6 rounded-full bg-primary px-4 py-1.5 text-xs text-primary-foreground transition-opacity",
@@ -866,6 +924,22 @@ export function ReaderView({
       </div>
 
       <ErrorDialog error={error} onOpenChange={(o) => !o && setError(null)} />
+      {page && (
+        <PromptDialog
+          open={promptOpen}
+          onOpenChange={setPromptOpen}
+          entityKind="page"
+          entityId={page.id}
+          title="Page prompt"
+          description="Scene description for illustration. The book art style and chapter setting are added automatically when composing."
+          fields={[
+            { key: "scene", label: "Scene", placeholder: "Rinka kneels in tall grass, a yellow dog asleep nearby" },
+            { key: "mood", label: "Mood", placeholder: "calm, wistful, golden hour" },
+            { key: "characters", label: "Characters in scene", placeholder: "Rinka, The Dog" },
+            { key: "camera", label: "Camera / framing", placeholder: "wide shot, low angle" },
+          ]}
+        />
+      )}
     </div>
   )
 }

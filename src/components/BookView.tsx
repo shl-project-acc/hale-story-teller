@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useState } from "react"
-import { BookOpen, Download, ImagePlus, Plus } from "lucide-react"
+import { BookOpen, Download, ImagePlus, Plus, Tag } from "lucide-react"
 import { open, save } from "@tauri-apps/plugin-dialog"
 import { convertFileSrc } from "@tauri-apps/api/core"
 import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
 import { BookCover } from "@/components/BookCover"
 import { Hint, InlineRename, useContextMenu } from "@/components/inline"
-import { ConfirmDialog, ErrorDialog, CharacterDialog } from "@/components/dialogs"
+import { exportChapterZipFlow, exportPageZipFlow, useExportFlows } from "@/lib/export"
+import { PromptDialog } from "@/components/PromptDialog"
+import { ConfirmDialog, ErrorDialog, ExportDoneDialog, ExportingToast, CharacterDialog } from "@/components/dialogs"
 import { api } from "@/lib/api"
 import { useLibrary } from "@/lib/store"
 import { cn } from "@/lib/utils"
@@ -60,6 +62,11 @@ export function BookView({
   const [newCharacter, setNewCharacter] = useState<import("@/lib/api").Character | null>(null)
   const { openMenu, menuNode } = useContextMenu()
 
+  const [exportedPath, setExportedPath] = useState<string | null>(null)
+  const { exporting, runExport } = useExportFlows(setError, setExportedPath)
+  const [promptOpen, setPromptOpen] = useState(false)
+  const [chapterPromptOpen, setChapterPromptOpen] = useState<number | null>(null)
+  const [pagePromptId, setPagePromptId] = useState<number | null>(null)
   const run = (fn: () => Promise<unknown>) => {
     fn().catch((err: unknown) => setError(err instanceof Error ? err.message : String(err)))
   }
@@ -217,6 +224,16 @@ export function BookView({
                   <span>{fmtDuration(totalDuration)} of audio</span>
                 </>
               )}
+              <Hint label="Illustration prompts">
+                <button
+                  type="button"
+                  className="flex items-center gap-1.5 rounded-full border border-border/60 px-2 py-0.5 text-[11px] hover:bg-accent"
+                  onClick={() => setPromptOpen(true)}
+                >
+                  <Tag className="size-3" />
+                  Prompts
+                </button>
+              </Hint>
             </div>
 
             <div className="mt-3 flex gap-2">
@@ -317,6 +334,14 @@ export function BookView({
                         onSelect: () => run(() => changeChapterCover(chapter.id)),
                       },
                       {
+                        label: "Edit prompt",
+                        onSelect: () => setChapterPromptOpen(chapter.id),
+                      },
+                      {
+                        label: "Export as ZIP...",
+                        onSelect: () => runExport(chapter.title, () => exportChapterZipFlow(chapter.id, chapter.title)),
+                      },
+                      {
                         label: "Delete chapter",
                         danger: true,
                         onSelect: () => setConfirm({ kind: "chapter", id: chapter.id, title: chapter.title }),
@@ -363,19 +388,34 @@ export function BookView({
                         </div>
                       </div>
                     </div>
-                    <Hint label="New page">
-                      <Button
-                        variant="ghost"
-                        size="icon-xs"
-                        className="size-6 shrink-0 rounded-full"
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          run(() => addPage(chapter.id, `Page ${chapterPages.length + 1}`))
-                        }}
-                      >
-                        <Plus className="size-3.5" />
-                      </Button>
-                    </Hint>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <Hint label="Chapter prompt">
+                        <Button
+                          variant="ghost"
+                          size="icon-xs"
+                          className="size-6 rounded-full"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            setChapterPromptOpen(chapter.id)
+                          }}
+                        >
+                          <Tag className="size-3.5" />
+                        </Button>
+                      </Hint>
+                      <Hint label="New page">
+                        <Button
+                          variant="ghost"
+                          size="icon-xs"
+                          className="size-6 rounded-full"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            run(() => addPage(chapter.id, `Page ${chapterPages.length + 1}`))
+                          }}
+                        >
+                          <Plus className="size-3.5" />
+                        </Button>
+                      </Hint>
+                    </div>
                   </div>
                   <div className="mt-3 flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2 text-xs text-muted-foreground">
@@ -417,6 +457,14 @@ export function BookView({
                               {
                                 label: "Rename page",
                                 onSelect: () => setPendingRename(p.id),
+                              },
+                              {
+                                label: "Edit prompt",
+                                onSelect: () => setPagePromptId(p.id),
+                              },
+                              {
+                                label: "Export as ZIP...",
+                                onSelect: () => runExport(p.title, () => exportPageZipFlow(p.id, p.title)),
                               },
                               {
                                 label: "Delete page",
@@ -599,6 +647,46 @@ export function BookView({
       />
 
       <ErrorDialog error={error} onOpenChange={(o) => !o && setError(null)} />
+      <ExportDoneDialog path={exportedPath} onOpenChange={(o) => !o && setExportedPath(null)} />
+      <ExportingToast label={exporting} />
+      <PromptDialog
+        open={promptOpen}
+        onOpenChange={setPromptOpen}
+        entityKind="book"
+        entityId={book.id}
+        title="Book prompts"
+        description="Descriptive prompt fields. They compose into the final image prompt with chapter and page context."
+        fields={[
+          { key: "artstyle", label: "Art style", placeholder: "soft watercolor children's book illustration, pastel palette, gentle outlines" },
+          { key: "cover", label: "Cover illustration", placeholder: "Rinka on the doorstep, holding her bag, morning light" },
+          { key: "negative", label: "Avoid (negative)", placeholder: "photorealistic, gore, text, watermark" },
+        ]}
+      />
+      <PromptDialog
+        open={chapterPromptOpen !== null}
+        onOpenChange={(o) => !o && setChapterPromptOpen(null)}
+        entityKind="chapter"
+        entityId={chapterPromptOpen ?? 0}
+        title="Chapter prompt"
+        description="Setting and atmosphere. It is inherited by every page scene in this chapter."
+        fields={[
+          { key: "setting", label: "Setting", placeholder: "a coastal town at dusk, salt wind, quiet streets" },
+        ]}
+      />
+      <PromptDialog
+        open={pagePromptId !== null}
+        onOpenChange={(o) => !o && setPagePromptId(null)}
+        entityKind="page"
+        entityId={pagePromptId ?? 0}
+        title="Page prompt"
+        description="Scene description for illustration. The book art style and chapter setting are added automatically when composing."
+        fields={[
+          { key: "scene", label: "Scene", placeholder: "Rinka kneels in tall grass, a yellow dog asleep nearby" },
+          { key: "mood", label: "Mood", placeholder: "calm, wistful, golden hour" },
+          { key: "characters", label: "Characters in scene", placeholder: "Rinka, The Dog" },
+          { key: "camera", label: "Camera / framing", placeholder: "wide shot, low angle" },
+        ]}
+      />
       {menuNode}
     </div>
   )

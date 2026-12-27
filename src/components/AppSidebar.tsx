@@ -20,7 +20,9 @@ import {
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { BookCover } from "@/components/BookCover"
 import { Hint, InlineRename, useContextMenu } from "@/components/inline"
-import { ConfirmDialog, ErrorDialog, NewBookDialog } from "@/components/dialogs"
+import { exportBookZipFlow, exportChapterZipFlow, exportPageZipFlow, useExportFlows } from "@/lib/export"
+import { ConfirmDialog, ErrorDialog, ExportDoneDialog, ExportingToast, NewBookDialog } from "@/components/dialogs"
+import { PromptDialog } from "@/components/PromptDialog"
 import { useLibrary } from "@/lib/store"
 import { useSidebar } from "@/components/ui/sidebar"
 import type { View } from "@/lib/nav"
@@ -106,6 +108,11 @@ export function AppSidebar({
     toggleBook(book.id, !openBooks.has(book.id))
   }
 
+  const [exportedPath, setExportedPath] = useState<string | null>(null)
+  const { exporting, runExport } = useExportFlows(setError, setExportedPath)
+  const [chapterPromptId, setChapterPromptId] = useState<number | null>(null)
+  const [bookPromptId, setBookPromptId] = useState<number | null>(null)
+  const [pagePromptId, setPagePromptId] = useState<number | null>(null)
   const run = (fn: () => Promise<unknown>) => {
     fn().catch((err: unknown) => setError(err instanceof Error ? err.message : String(err)))
   }
@@ -174,7 +181,6 @@ export function AppSidebar({
   const menu = [
     { label: "Home", icon: Home, active: view.name === "home", go: () => navigate({ name: "home" }) },
     { label: "Search", icon: Search, active: view.name === "search", go: () => navigate({ name: "search" }) },
-    { label: "Settings", icon: Settings, active: view.name === "settings", go: () => navigate({ name: "settings" }) },
   ]
 
   return (
@@ -267,6 +273,14 @@ export function AppSidebar({
                               },
                               { label: "New chapter", onSelect: () => newChapter(book) },
                               {
+                                label: "Edit prompt",
+                                onSelect: () => setBookPromptId(book.id),
+                              },
+                              {
+                                label: "Export as ZIP...",
+                                onSelect: () => runExport(book.title, () => exportBookZipFlow(book.id, book.title)),
+                              },
+                              {
                                 label: "Delete book",
                                 danger: true,
                                 onSelect: () =>
@@ -322,6 +336,14 @@ export function AppSidebar({
                                         onSelect: () => newPage(chapter),
                                       },
                                       {
+                                        label: "Edit prompt",
+                                        onSelect: () => setChapterPromptId(chapter.id),
+                                      },
+                                      {
+                                        label: "Export as ZIP...",
+                                        onSelect: () => runExport(chapter.title, () => exportChapterZipFlow(chapter.id, chapter.title)),
+                                      },
+                                      {
                                         label: "Delete chapter",
                                         danger: true,
                                         onSelect: () =>
@@ -356,6 +378,14 @@ export function AppSidebar({
                                             {
                                               label: "Rename page",
                                               onSelect: () => setPendingRename(p.id),
+                                            },
+                                            {
+                                              label: "Edit prompt",
+                                              onSelect: () => setPagePromptId(p.id),
+                                            },
+                                            {
+                                              label: "Export as ZIP...",
+                                              onSelect: () => runExport(p.title, () => exportPageZipFlow(p.id, p.title)),
                                             },
                                             {
                                               label: "Delete page",
@@ -435,6 +465,18 @@ export function AppSidebar({
           {theme === "dark" ? <Sun className="size-4 shrink-0 text-muted-foreground" /> : <Moon className="size-4 shrink-0 text-muted-foreground" />}
           <span className={cn(collapsed && "hidden")}>{theme === "dark" ? "Light mode" : "Dark mode"}</span>
         </button>
+        <button
+          type="button"
+          onClick={() => navigate({ name: "settings" })}
+          className={cn(
+            "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-accent",
+            collapsed && "justify-center",
+            view.name === "settings" && "bg-accent font-medium",
+          )}
+        >
+          <Settings className="size-4 shrink-0 text-muted-foreground" />
+          <span className={cn(collapsed && "hidden")}>Settings</span>
+        </button>
         <div className={cn("px-2 text-[10px] tabular-nums text-muted-foreground/70", collapsed && "hidden")}>
           Hale Story Teller{appVersion ? ` v${appVersion}` : ""}
         </div>
@@ -494,6 +536,46 @@ export function AppSidebar({
         }}
       />
       <ErrorDialog error={error} onOpenChange={(o) => !o && setError(null)} />
+      <ExportDoneDialog path={exportedPath} onOpenChange={(o) => !o && setExportedPath(null)} />
+      <ExportingToast label={exporting} />
+      <PromptDialog
+        open={chapterPromptId !== null}
+        onOpenChange={(o) => !o && setChapterPromptId(null)}
+        entityKind="chapter"
+        entityId={chapterPromptId ?? 0}
+        title="Chapter prompt"
+        description="Setting and atmosphere. It is inherited by every page scene in this chapter."
+        fields={[
+          { key: "setting", label: "Setting", placeholder: "a coastal town at dusk, salt wind, quiet streets" },
+        ]}
+      />
+      <PromptDialog
+        open={bookPromptId !== null}
+        onOpenChange={(o) => !o && setBookPromptId(null)}
+        entityKind="book"
+        entityId={bookPromptId ?? 0}
+        title="Book prompts"
+        description="Descriptive prompt fields. They compose into the final image prompt with chapter and page context."
+        fields={[
+          { key: "artstyle", label: "Art style", placeholder: "soft watercolor children's book illustration, pastel palette, gentle outlines" },
+          { key: "cover", label: "Cover illustration", placeholder: "Rinka on the doorstep, holding her bag, morning light" },
+          { key: "negative", label: "Avoid (negative)", placeholder: "photorealistic, gore, text, watermark" },
+        ]}
+      />
+      <PromptDialog
+        open={pagePromptId !== null}
+        onOpenChange={(o) => !o && setPagePromptId(null)}
+        entityKind="page"
+        entityId={pagePromptId ?? 0}
+        title="Page prompt"
+        description="Scene description for illustration. The book art style and chapter setting are added automatically when composing."
+        fields={[
+          { key: "scene", label: "Scene", placeholder: "Rinka kneels in tall grass, a yellow dog asleep nearby" },
+          { key: "mood", label: "Mood", placeholder: "calm, wistful, golden hour" },
+          { key: "characters", label: "Characters in scene", placeholder: "Rinka, The Dog" },
+          { key: "camera", label: "Camera / framing", placeholder: "wide shot, low angle" },
+        ]}
+      />
       {menuNode}
     </Sidebar>
   )

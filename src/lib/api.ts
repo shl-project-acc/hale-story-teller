@@ -73,6 +73,20 @@ export interface SearchHit {
   snippet: string;
 }
 
+export interface LibraryEntry {
+  id: string;
+  name: string;
+  path: string;
+  last_opened_at: number;
+}
+
+export interface AppConfig {
+  engineRoot: string | null;
+  libraries: LibraryEntry[];
+  activeLibraryId: string | null;
+  dataRoot: string | null;
+}
+
 export interface Settings {
   voice: string;
   speed: number;
@@ -81,6 +95,49 @@ export interface Settings {
   readerLineHeight: number;
   readerLetterSpacing: number;
   readerHighlight: string;
+  /** Global theme accent color (hex) - empty string = shadcn default. Drives
+   * --primary app-wide and the karaoke highlight (translucent in dark theme). */
+  themeColor: string;
+  /** Reader page paper background per theme (hex) - empty string = theme default. */
+  pageBgLight: string;
+  pageBgDark: string;
+  /** Optional pattern image (absolute path) TILED over the reading paper. */
+  pagePatternPath: string;
+  /** Pattern tile size in px (one axis; height auto). */
+  pagePatternSize: number;
+  /** Grain overlay amount 0-100 (simulates book paper texture). */
+  pageGrain: number;
+  /** Karaoke highlight opacity 5-100 for the custom theme color. */
+  highlightOpacity: number;
+}
+
+export interface ModelCard {
+  slug: string;
+  title: string;
+  subtitle: string;
+  kind: string; // runtime | tts | image
+  version: string;
+  size_estimate: string;
+  disk_estimate: string;
+  license: string;
+  vram_note: string;
+  source_url: string;
+  icon_url: string;
+  runtime_slug: string | null;
+  disk_paths: string[];
+  install_spec: unknown;
+  uninstall_spec: unknown;
+  status: string; // not_installed | installing | ready | error
+  installed_version: string;
+  size_bytes: number;
+  error: string;
+}
+
+export interface ModelProgress {
+  slug: string;
+  stage: string;
+  detail: string;
+  pct: number;
 }
 
 function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
@@ -88,7 +145,13 @@ function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
 }
 
 export const api = {
-  initDataRoot: (path: string) => call<void>("init_data_root", { path }),
+  completeSetup: (engineRoot: string, dataRoot: string) =>
+    call<void>("complete_setup", { engineRoot, dataRoot }),
+  getAppConfig: () => call<AppConfig>("get_app_config"),
+  setEngineRoot: (path: string) => call<void>("set_engine_root", { path }),
+  addLibrary: (path: string) => call<string>("add_library", { path }),
+  switchLibrary: (id: string) => call<void>("switch_library", { id }),
+  removeLibrary: (id: string) => call<void>("remove_library", { id }),
   getDataRoot: () => call<string>("get_data_root"),
   createBook: (title: string, author: string) => call<number>("create_book", { title, author }),
   listBooks: () => call<Book[]>("list_books"),
@@ -129,6 +192,17 @@ export const api = {
     call<string>("set_character_portrait", { characterId, srcPath }),
   getMcpInfo: () =>
     call<{ running: boolean; port: number; url: string; db_path: string; data_root: string }>("mcp_info"),
+  exportPageZip: (pageId: number, path: string) => call<string>("export_page_zip", { pageId, path }),
+  exportChapterZip: (chapterId: number, path: string) => call<string>("export_chapter_zip", { chapterId, path }),
+  exportBookZip: (bookId: number, path: string) => call<string>("export_book_zip", { bookId, path }),
+  setPrompt: (entityKind: string, entityId: number, field: string, value: string) =>
+    call<void>("set_prompt", { entityKind, entityId, field, value }),
+  getPrompts: (entityKind: string, entityId: number) =>
+    call<Record<string, string>>("get_prompts", { entityKind, entityId }),
+  modelCardsList: () => call<ModelCard[]>("model_cards_list"),
+  modelInstall: (slug: string) => call<void>("model_install", { slug }),
+  modelDelete: (slug: string) => call<void>("model_delete", { slug }),
+  modelReinstall: (slug: string) => call<void>("model_reinstall", { slug }),
   mcpStart: (port: number) => call<void>("mcp_start", { port }),
   mcpStop: () => call<void>("mcp_stop"),
   ttsStatus: () =>
@@ -140,8 +214,7 @@ export const api = {
       voice,
       speed,
     }),
-  modelsStatus: () =>
-    call<Record<string, { installed: boolean; bytes: number }>>("models_status"),
+
   exportBook: (bookId: number, format: "txt" | "docx" | "pdf", dest: string) =>
     call<string>("export_book", { bookId, format, dest }),
   searchPages: (query: string) => call<SearchHit[]>("search_pages", { query }),

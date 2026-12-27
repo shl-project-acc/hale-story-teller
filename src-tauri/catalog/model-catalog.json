@@ -1,0 +1,134 @@
+{
+  "catalog_version": "1.1.0",
+  "cards": [
+    {
+      "slug": "python-torch-cuda",
+      "title": "Python + Torch CUDA runtime",
+      "subtitle": "Base runtime shared by all engine models (~2.7 GB download).",
+      "kind": "runtime",
+      "version": "1.0.0",
+      "size_estimate": "~2.7 GB download",
+      "disk_estimate": "~4 GB",
+      "license": "Apache-2.0 / BSD (PyTorch, Python PSF)",
+      "vram_note": "CUDA 12.4 build for NVIDIA GPUs",
+      "source_url": "https://www.python.org/downloads/",
+      "icon_url": "",
+      "runtime_slug": null,
+      "disk_paths": ["engine/tts"],
+      "install_spec": [
+        { "id": "python", "step": "python_embed", "url": "https://www.python.org/ftp/python/3.12.8/python-3.12.8-embed-amd64.zip" },
+        { "id": "pip", "step": "pip_bootstrap" },
+        { "id": "torch", "step": "pip_install", "args": ["torch", "--index-url", "https://download.pytorch.org/whl/cu124"], "stage": "install-torch" }
+      ],
+      "uninstall_spec": [
+        { "id": "dir", "step": "remove_dir", "path": "engine/tts" }
+      ]
+    },
+    {
+      "slug": "kokoro-82m-tts",
+      "title": "Kokoro-82M TTS",
+      "subtitle": "Narration engine with real word timestamps (82M params).",
+      "kind": "tts",
+      "version": "1.0.0",
+      "size_estimate": "~350 MB download",
+      "disk_estimate": "~500 MB",
+      "license": "Apache-2.0",
+      "vram_note": "Runs on CUDA; first synthesis loads the model (~1 min once)",
+      "source_url": "https://huggingface.co/hexgrad/Kokoro-82M",
+      "icon_url": "https://cdn.jsdelivr.net/npm/@thesvg/static@latest/dist/svg/kokoro-tts/default.svg",
+      "runtime_slug": "python-torch-cuda",
+      "disk_paths": ["engine/hf"],
+      "install_spec": [
+        { "id": "packages", "step": "pip_install", "args": ["kokoro", "soundfile"], "stage": "install-engine" },
+        { "id": "server", "step": "write_file", "name": "server.py", "asset": "tts_server" }
+      ],
+      "uninstall_spec": [
+        { "id": "packages", "step": "pip_uninstall", "args": ["kokoro", "soundfile"] },
+        { "id": "cache", "step": "remove_dir", "path": "engine/hf" }
+      ]
+    },
+    {
+      "slug": "supertonic-3-tts",
+      "title": "Supertonic 3 TTS",
+      "subtitle": "31 languages including Indonesian (lang=id), ONNX on CPU, voices F1-F5 / M1-M5.",
+      "kind": "tts",
+      "version": "1.3.1",
+      "size_estimate": "~385 MB download",
+      "disk_estimate": "~400 MB",
+      "license": "MIT (Supertonic)",
+      "vram_note": "CPU only - no VRAM used, ~4.7 s per short sentence",
+      "source_url": "https://huggingface.co/Supertone/supertonic-3",
+      "icon_url": "",
+      "runtime_slug": "python-torch-cuda",
+      "disk_paths": ["engine/supertonic"],
+      "install_spec": [
+        { "id": "packages", "step": "pip_install", "args": ["supertonic"], "stage": "install-supertonic" },
+        { "id": "warmup", "step": "pip_install", "args": ["soundfile"], "stage": "install-supertonic" },
+        { "id": "server", "step": "write_file", "name": "server.py", "asset": "tts_server" },
+        { "id": "cache", "step": "remove_dir", "path": "engine/supertonic" }
+      ],
+      "uninstall_spec": [
+        { "id": "packages", "step": "pip_uninstall", "args": ["supertonic"] },
+        { "id": "cache", "step": "remove_dir", "path": "engine/supertonic" }
+      ]
+    },
+    {
+      "slug": "chatterbox-id-tts",
+      "title": "Chatterbox Indonesian",
+      "subtitle": "Bahasa Indonesia finetune (3.0 GB weights), voice cloning via audio prompt.",
+      "kind": "tts",
+      "version": "0.1.7",
+      "size_estimate": "~3.0 GB download",
+      "disk_estimate": "~3.0 GB",
+      "license": "MIT (ResembleAI) / CC-BY-NC finetune",
+      "vram_note": "CUDA - ~4x slower per sentence than Supertonic",
+      "source_url": "https://huggingface.co/grandhigh/Chatterbox-TTS-Indonesian",
+      "icon_url": "",
+      "runtime_slug": "python-torch-cuda",
+      "disk_paths": ["engine/chatterbox"],
+      "install_spec": [
+        { "id": "packages", "step": "pip_install", "args": ["chatterbox-tts"], "stage": "install-chatterbox" },
+        { "id": "pin-kernels", "step": "pip_install", "args": ["kernels==0.14.1"], "stage": "install-chatterbox" },
+        { "id": "ve", "step": "hf_file", "repo": "ResembleAI/chatterbox", "file": "ve.safetensors", "dest": "chatterbox/ve.safetensors", "stage": "fetch-chatterbox" },
+        { "id": "s3gen", "step": "hf_file", "repo": "ResembleAI/chatterbox", "file": "s3gen.safetensors", "dest": "chatterbox/s3gen.safetensors", "stage": "fetch-chatterbox" },
+        { "id": "tokenizer", "step": "hf_file", "repo": "ResembleAI/chatterbox", "file": "tokenizer.json", "dest": "chatterbox/tokenizer.json", "stage": "fetch-chatterbox" },
+        { "id": "conds", "step": "hf_file", "repo": "ResembleAI/chatterbox", "file": "conds.pt", "dest": "chatterbox/conds.pt", "stage": "fetch-chatterbox" },
+        { "id": "t3cfg", "step": "hf_file", "repo": "grandhigh/Chatterbox-TTS-Indonesian", "file": "t3_cfg.safetensors", "dest": "chatterbox/t3_cfg.safetensors", "stage": "fetch-chatterbox" },
+        { "id": "ref", "step": "hf_file", "repo": "Eempostor/F5-TTS-INDO-FINETUNE-V2", "file": "ref_reporter.mp3", "dest": "f5/ref_reporter.mp3", "stage": "fetch-chatterbox" },
+        { "id": "server", "step": "write_file", "name": "server.py", "asset": "tts_server" }
+      ],
+      "uninstall_spec": [
+        { "id": "packages", "step": "pip_uninstall", "args": ["chatterbox-tts"] },
+        { "id": "cache", "step": "remove_dir", "path": "engine/chatterbox" }
+      ]
+    },
+    {
+      "slug": "f5-tts-id-v2",
+      "title": "F5-TTS Indonesian V2",
+      "subtitle": "Zero-shot voice cloning, 131 h Indonesian data, voices f5_id_f / f5_id_m.",
+      "kind": "tts",
+      "version": "1.2.1",
+      "size_estimate": "~1.7 GB download",
+      "disk_estimate": "~1.7 GB",
+      "license": "MIT (F5-TTS) / CC-BY-NC finetune",
+      "vram_note": "CUDA - needs transformers==5.2.0, numpy<2, safetensors==0.5.3",
+      "source_url": "https://huggingface.co/Eempostor/F5-TTS-INDO-FINETUNE-V2",
+      "icon_url": "",
+      "runtime_slug": "python-torch-cuda",
+      "disk_paths": ["engine/f5"],
+      "install_spec": [
+        { "id": "packages", "step": "pip_install", "args": ["f5-tts"], "stage": "install-f5" },
+        { "id": "pin", "step": "pip_install", "args": ["transformers==5.2.0", "numpy<2", "safetensors==0.5.3", "kernels==0.14.1"], "stage": "install-f5" },
+        { "id": "weights", "step": "hf_file", "repo": "Eempostor/F5-TTS-INDO-FINETUNE-V2", "file": "f5_tts_indo_v2.pt", "dest": "f5/f5_tts_indo_v2.pt", "stage": "fetch-f5" },
+        { "id": "vocab", "step": "hf_file", "repo": "Eempostor/F5-TTS-INDO-FINETUNE-V2", "file": "vocab.txt", "dest": "f5/vocab.txt", "stage": "fetch-f5" },
+        { "id": "ref-f", "step": "hf_file", "repo": "Eempostor/F5-TTS-INDO-FINETUNE-V2", "file": "ref_reporter.mp3", "dest": "f5/ref_reporter.mp3", "stage": "fetch-f5" },
+        { "id": "ref-m", "step": "hf_file", "repo": "Eempostor/F5-TTS-INDO-FINETUNE-V2", "file": "ref_prabowo.mp3", "dest": "f5/ref_prabowo.mp3", "stage": "fetch-f5" },
+        { "id": "server", "step": "write_file", "name": "server.py", "asset": "tts_server" }
+      ],
+      "uninstall_spec": [
+        { "id": "packages", "step": "pip_uninstall", "args": ["f5-tts"] },
+        { "id": "cache", "step": "remove_dir", "path": "engine/f5" }
+      ]
+    }
+  ]
+}
