@@ -47,7 +47,7 @@ fn build_srt(text: &str, sentences: &[(f64, f64, i64, i64)]) -> Option<String> {
     for (start, end, cs, ce) in sentences {
         let cs = (*cs as usize).min(text.len());
         let ce = (*ce as usize).clamp(cs, text.len());
-        let cue = text.get(cs..ce).unwrap_or("").trim();
+        let cue = strip_markup(text.get(cs..ce).unwrap_or("")).trim().to_string();
         if cue.is_empty() {
             continue;
         }
@@ -177,7 +177,7 @@ fn add_page_files(
     p: &PageData,
 ) -> Result<(), String> {
     let base = format!("{prefix}{ordinal:02} - {}", sanitize(&p.title));
-    zip_add(w, &format!("{base}.txt"), p.text.as_bytes())?;
+    zip_add(w, &format!("{base}.txt"), strip_markup(&p.text).as_bytes())?;
     if let Some(srt) = build_srt(&p.text, &p.sentences) {
         zip_add(w, &format!("{base}.srt"), srt.as_bytes())?;
     }
@@ -333,6 +333,106 @@ fn _abs_marker() -> PathBuf {
 
 // ---- Whole-book text writers: TXT / DOCX / PDF ------------------------------
 
+/// Inline formatting carried by a run of text.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct Style {
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strike: bool,
+}
+
+fn merge(base: Style, add: Style) -> Style {
+    Style {
+        bold: base.bold || add.bold,
+        italic: base.italic || add.italic,
+        underline: base.underline || add.underline,
+        strike: base.strike || add.strike,
+    }
+}
+
+fn marker_at(c: &[char], i: usize) -> Option<(usize, Style)> {
+    if i >= c.len() {
+        return None;
+    }
+    if c[i] == '*' {
+        if i + 2 < c.len() && c[i + 1] == '*' && c[i + 2] == '*' {
+            return Some((3, Style { bold: true, italic: true, ..Style::default() }));
+        }
+        if i + 1 < c.len() && c[i + 1] == '*' {
+            return Some((2, Style { bold: true, ..Style::default() }));
+        }
+        return Some((1, Style { italic: true, ..Style::default() }));
+    }
+    if i + 1 < c.len() && c[i] == '_' && c[i + 1] == '_' {
+        return Some((2, Style { underline: true, ..Style::default() }));
+    }
+    if i + 1 < c.len() && c[i] == '~' && c[i + 1] == '~' {
+        return Some((2, Style { strike: true, ..Style::default() }));
+    }
+    None
+}
+
+fn close_of(c: &[char], from: usize, marker: &[char]) -> Option<usize> {
+    let len = marker.len();
+    if c.len() < from + len {
+        return None;
+    }
+    let mut i = from;
+    while i + len <= c.len() {
+        if c[i..i + len] == *marker {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Split `***x***`, `**x**`, `__x__`, `~~x~~`, `*x*` into styled runs.
+pub fn markup_runs(text: &str) -> Vec<(String, Style)> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out: Vec<(String, Style)> = Vec::new();
+    let mut buf = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        match marker_at(&chars, i) {
+            Some((len, add)) if i + len < chars.len() => {
+                let marker: Vec<char> = chars[i..i + len].to_vec();
+                let close = close_of(&chars, i + len, &marker);
+                match close {
+                    Some(j) if j > i + len => {
+                        if !buf.is_empty() {
+                            out.push((std::mem::take(&mut buf), Style::default()));
+                        }
+                        let inner: String = chars[i + len..j].iter().collect();
+                        for (t, s) in markup_runs(&inner) {
+                            out.push((t, merge(add, s)));
+                        }
+                        i = j + len;
+                    }
+                    _ => {
+                        buf.push(chars[i]);
+                        i += 1;
+                    }
+                }
+            }
+            _ => {
+                buf.push(chars[i]);
+                i += 1;
+            }
+        }
+    }
+    if !buf.is_empty() {
+        out.push((buf, Style::default()));
+    }
+    out
+}
+
+/// Markup removed, for plain text targets.
+pub fn strip_markup(text: &str) -> String {
+    markup_runs(text).into_iter().map(|(t, _)| t).collect()
+}
+
 pub struct PageRow {
     pub chapter: String,
     pub title: String,
@@ -388,7 +488,7 @@ pub fn write_txt(dest: &Path, title: &str, author: &str, description: &str, rows
             out.push_str(&format!("\n{}\n\n", row.chapter));
             last_chapter = row.chapter.clone();
         }
-        out.push_str(&format!("{}\n\n{}\n\n", row.title, row.text.replace("\r\n", "\n")));
+        out.push_str(&format!("{}\n\n{}\n\n", row.title, strip_markup(&row.text.replace("\r\n", "\n"))));
     }
     std::fs::write(dest, out).map_err(|e| format!("write {}: {e}", dest.display()))
 }
@@ -400,22 +500,34 @@ fn esc_xml(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-/// One paragraph with optional bold/size styling.
+/// One paragraph; `bold` is the base weight, inline markup adds bold/italic/underline/strike per run.
 fn docx_para(text: &str, size: u32, bold: bool) -> String {
     let mut runs = String::new();
     for (i, line) in text.split('\n').enumerate() {
         if i > 0 {
             runs.push_str("<w:r><w:br/></w:r>");
         }
-        runs.push_str(&format!(
-            "<w:r><w:rPr>{}</w:rPr><w:t xml:space=\"preserve\">{}</w:t></w:r>",
-            if bold {
-                format!("<w:b/><w:sz w:val=\"{}\"/>", size * 2)
-            } else {
-                format!("<w:sz w:val=\"{}\"/>", size * 2)
-            },
-            esc_xml(line)
-        ));
+        for (chunk, st) in markup_runs(line) {
+            let mut props = String::new();
+            if bold || st.bold {
+                props.push_str("<w:b/>");
+            }
+            if st.italic {
+                props.push_str("<w:i/>");
+            }
+            if st.underline {
+                props.push_str("<w:u w:val=\"single\"/>");
+            }
+            if st.strike {
+                props.push_str("<w:strike/>");
+            }
+            props.push_str(&format!("<w:sz w:val=\"{}\"/>", size * 2));
+            runs.push_str(&format!(
+                "<w:r><w:rPr>{}</w:rPr><w:t xml:space=\"preserve\">{}</w:t></w:r>",
+                props,
+                esc_xml(&chunk)
+            ));
+        }
     }
     format!("<w:p><w:pPr><w:spacing w:after=\"120\"/></w:pPr>{}</w:p>", runs)
 }
@@ -512,7 +624,7 @@ pub fn write_pdf(dest: &Path, title: &str, author: &str, description: &str, rows
     }
     if !description.is_empty() {
         lines.push((String::new(), 11));
-        for l in wrap(description) {
+        for l in wrap(&strip_markup(description)) {
             lines.push((l, 11));
         }
     }
@@ -525,7 +637,7 @@ pub fn write_pdf(dest: &Path, title: &str, author: &str, description: &str, rows
             last_chapter = row.chapter.clone();
         }
         lines.push((row.title.clone(), 13));
-        for l in wrap(&row.text) {
+        for l in wrap(&strip_markup(&row.text)) {
             lines.push((l, 11));
         }
         lines.push((String::new(), 11));
@@ -677,6 +789,34 @@ mod tests {
                 _ => unreachable!(),
             }
         }
+    }
+
+    #[test]
+    fn markup_splits_bold_italic_underline_strike() {
+        let runs = markup_runs("a *b* **c** __d__ ~~e~~ ***f***");
+        let find = |want: &str| runs.iter().find(|(t, _)| t == want).expect(want).1;
+        assert!(find("a ").eq(&Style::default()));
+        let b = find("b");
+        assert!(b.italic && !b.bold && !b.underline && !b.strike);
+        let c = find("c");
+        assert!(c.bold && !c.italic && !c.underline && !c.strike);
+        assert!(find("d").underline);
+        assert!(find("e").strike);
+        let f = find("f");
+        assert!(f.bold && f.italic);
+        assert_eq!(strip_markup("a *b* **c**"), "a b c");
+        // unbalanced markers stay literal
+        assert_eq!(markup_runs("*buka"), vec![("*buka".to_string(), Style::default())]);
+    }
+
+    #[test]
+    fn docx_runs_carry_formatting() {
+        let p = docx_para("biasa *miring* **tebal** __garis__ ~~coret~~", 11, false);
+        assert!(p.contains("<w:i/>"));
+        assert!(p.contains("<w:b/>"));
+        assert!(p.contains("<w:u w:val=\"single\"/>"));
+        assert!(p.contains("<w:strike/>"));
+        assert!(!p.contains('*'));
     }
 
     #[test]

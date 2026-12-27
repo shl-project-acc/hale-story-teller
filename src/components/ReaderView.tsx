@@ -21,34 +21,80 @@ import type { View } from "@/lib/nav"
 /** Cross-navigation intent (ReaderView remounts per page via key={view.pageId}). */
 let pendingAuto: "play" | "gen" | null = null
 
-/** Render *javanese* spans as italics in page text without a markdown dependency. */
+type InlineStyle = { bold?: boolean; italic?: boolean; underline?: boolean; strike?: boolean }
+type Token = { text: string; style: InlineStyle }
+
+/** ***bold italic***, **bold**, __underline__, ~~strike~~, *italic* */
+const INLINE_RE = /(\*\*\*[^*\n]+\*\*\*|\*\*[^*\n]+\*\*|__[^_\n]+__|~~[^~\n]+~~|\*[^*\n]+\*)/g
+
+function tokenizeInline(text: string): Token[] {
+  const out: Token[] = []
+  for (const part of text.split(INLINE_RE)) {
+    if (!part) continue
+    if (part.length > 6 && part.startsWith("***") && part.endsWith("***"))
+      out.push({ text: part.slice(3, -3), style: { bold: true, italic: true } })
+    else if (part.length > 4 && part.startsWith("**") && part.endsWith("**"))
+      out.push({ text: part.slice(2, -2), style: { bold: true } })
+    else if (part.length > 4 && part.startsWith("__") && part.endsWith("__"))
+      out.push({ text: part.slice(2, -2), style: { underline: true } })
+    else if (part.length > 4 && part.startsWith("~~") && part.endsWith("~~"))
+      out.push({ text: part.slice(2, -2), style: { strike: true } })
+    else if (part.length > 2 && part.startsWith("*") && part.endsWith("*"))
+      out.push({ text: part.slice(1, -1), style: { italic: true } })
+    else out.push({ text: part, style: {} })
+  }
+  return out
+}
+
+function StyleWrap({ style, children }: { style: InlineStyle; children: React.ReactNode }) {
+  let node = <>{children}</>
+  if (style.strike) node = <s>{node}</s>
+  if (style.underline) node = <u>{node}</u>
+  if (style.italic) node = <em>{node}</em>
+  if (style.bold) node = <strong>{node}</strong>
+  return node
+}
+
+/** Render inline markup (italic/bold/underline/strike) without a markdown dependency. */
 function renderInline(text: string) {
-  if (!text.includes("*")) return text
-  return text.split(/(\*[^*\n]+\*)/g).map((part, i) =>
-    part.length > 2 && part.startsWith("*") && part.endsWith("*") ? (
-      <em key={i}>{part.slice(1, -1)}</em>
+  if (!/\*|__|~~/.test(text)) return text
+  return tokenizeInline(text).map((tok, i) =>
+    tok.style.bold || tok.style.italic || tok.style.underline || tok.style.strike ? (
+      <StyleWrap key={i} style={tok.style}>
+        {tok.text}
+      </StyleWrap>
     ) : (
-      <Fragment key={i}>{part}</Fragment>
+      <Fragment key={i}>{tok.text}</Fragment>
     ),
   )
 }
 
-/** Stored page text -> clipboard HTML, so paste into Word/web keeps the italics. */
+/** Stored page text -> clipboard HTML, so paste into Word/web keeps the formatting. */
 function textToClipboardHtml(text: string) {
   const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
   const inline = (p: string) =>
-    p
-      .split(/(\*[^*\n]+\*)/g)
-      .map((part) =>
-        part.length > 2 && part.startsWith("*") && part.endsWith("*")
-          ? `<em>${esc(part.slice(1, -1))}</em>`
-          : esc(part),
-      )
+    tokenizeInline(p)
+      .map((tok) => {
+        let h = esc(tok.text)
+        if (tok.style.strike) h = `<s>${h}</s>`
+        if (tok.style.underline) h = `<u>${h}</u>`
+        if (tok.style.italic) h = `<em>${h}</em>`
+        if (tok.style.bold) h = `<strong>${h}</strong>`
+        return h
+      })
       .join("")
   return text
     .split(/\n\s*\n/)
     .filter((p) => p.trim())
     .map((p) => `<p>${inline(p.trim())}</p>`)
+    .join("")
+}
+
+/** Same text with every markup marker removed (plain-text clipboard flavour). */
+function stripInline(text: string) {
+  if (!/\*|__|~~/.test(text)) return text
+  return tokenizeInline(text)
+    .map((t) => t.text)
     .join("")
 }
 
@@ -600,7 +646,7 @@ export function ReaderView({
 
   const copy = async () => {
     if (!page) return
-    const plain = page.text.replace(/\*/g, "")
+    const plain = stripInline(page.text)
     try {
       if (typeof ClipboardItem !== "undefined" && navigator.clipboard?.write) {
         await navigator.clipboard.write([
