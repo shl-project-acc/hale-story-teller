@@ -10,7 +10,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { ErrorDialog } from "@/components/dialogs"
 import { useLibrary } from "@/lib/store"
 import { useTheme, type Theme } from "@/lib/theme"
-import { HIGHLIGHT_MODES, READER_FONTS, VOICES } from "@/lib/story"
+import { HIGHLIGHT_MODES, MODELS, READER_FONTS, VOICE_LABELS, VOICES, voiceEngine } from "@/lib/story"
 
 const THEMES: { value: Theme; label: string }[] = [
   { value: "light", label: "Light" },
@@ -32,6 +32,14 @@ export function SettingsView() {
   } | null>(null)
   const [copied, setCopied] = useState(false)
   const [mcpPort, setMcpPort] = useState("8765")
+  const [models, setModels] = useState<Record<string, { installed: boolean; bytes: number }> | null>(null)
+
+  useEffect(() => {
+    api
+      .modelsStatus()
+      .then(setModels)
+      .catch(() => setModels(null))
+  }, [refresh])
 
   useEffect(() => {
     import("@tauri-apps/api/app")
@@ -77,11 +85,20 @@ export function SettingsView() {
                   <SelectContent>
                     {VOICES.map((v) => (
                       <SelectItem key={v} value={v}>
-                        {v}
+                        {VOICE_LABELS[v] ? `${VOICE_LABELS[v]} (${v})` : v}
                       </SelectItem>
                     ))}
                   </SelectContent>
                 </Select>
+              </div>
+              <div className="flex items-center justify-between gap-4">
+                <div>
+                  <div className="text-sm font-medium">Engine</div>
+                  <div className="text-xs text-muted-foreground">Serving the selected voice</div>
+                </div>
+                <div className="text-sm font-medium text-muted-foreground">
+                  {voiceEngine(settings.voice)}
+                </div>
               </div>
               <div className="flex items-center justify-between gap-4">
                 <div>
@@ -101,6 +118,47 @@ export function SettingsView() {
                   </span>
                 </div>
               </div>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle>Model Manager</CardTitle>
+              <CardDescription>Installed TTS engines and the voices each one serves.</CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              {MODELS.map((m) => {
+                const state = models?.[m.id]
+                return (
+                  <div key={m.id} className="flex items-start justify-between gap-4">
+                    <div className="min-w-0">
+                      <div className="text-sm font-medium">{m.name}</div>
+                      <div className="text-xs text-muted-foreground">{m.detail}</div>
+                      <div className="mt-1 text-xs text-muted-foreground">Voices: {m.voices}</div>
+                    </div>
+                    <div className="shrink-0 text-right">
+                      <div
+                        className={
+                          state?.installed
+                            ? "text-xs font-medium text-green-600 dark:text-green-400"
+                            : "text-xs font-medium text-muted-foreground"
+                        }
+                      >
+                        {state ? (state.installed ? "Installed" : "Not installed") : "-"}
+                      </div>
+                      <div className="text-xs tabular-nums text-muted-foreground">
+                        {state?.installed && state.bytes > 0
+                          ? `${(state.bytes / 1024 ** 3).toFixed(2)} GB`
+                          : m.size}
+                      </div>
+                    </div>
+                  </div>
+                )
+              })}
+              <p className="text-xs text-muted-foreground">
+                Model weights live in the data folder under engine/. Add a new engine by dropping its files there
+                and extending tts_server.py.
+              </p>
             </CardContent>
           </Card>
 

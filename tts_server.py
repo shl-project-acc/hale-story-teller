@@ -16,24 +16,177 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 _HALE_DATA = os.environ.get("HALE_DATA_ROOT")
 if _HALE_DATA:
     os.environ.setdefault("HF_HOME", os.path.join(_HALE_DATA, "engine", "hf"))
+    os.environ.setdefault("SUPERTONIC_CACHE_DIR", os.path.join(_HALE_DATA, "engine", "supertonic"))
 
 IDLE_TIMEOUT = float(os.environ.get("HALE_TTS_IDLE_TIMEOUT", "1800"))
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8815
 RATE = 24000
+CB_PROMPT = os.path.join(_HALE_DATA or ".", "engine", "f5", "ref_reporter.mp3") if _HALE_DATA else None
 
 import soundfile as sf  # noqa: E402
-import torch  # noqa: E402
-from kokoro import KPipeline  # noqa: E402
 
 lock = threading.Lock()
 last_request = _time.time()
-pipelines: dict[str, KPipeline] = {}
+pipelines = {}
+supertonic_tts = None
+supertonic_styles = {}
+chatterbox = None
+f5_tts = None
+
+F5_REFS = {
+    "f5_id_f": ("ref_reporter.mp3", "dikatakan ternyata cek 3 miliar yang diberikan untuk mahar pernikahan ini adalah palsu."),
+    "f5_id_m": ("ref_prabowo.mp3", "Selamat pagi, salam sejahtera bagi kita sekalian."),
+}
+# Chatterbox needs a reference clip: reuse F5's clean female sample as the default voice prompt.
 
 
-def get_pipeline(lang: str) -> KPipeline:
+def _is_supertonic(voice: str) -> bool:
+    """Supertonic preset voices are F1-F5 / M1-M5; everything else is Kokoro."""
+    return bool(re.fullmatch(r"[FM][1-5]", voice or ""))
+
+
+def get_chatterbox():
+    """Chatterbox TTS Indonesian finetune (2.1 GB t3 + 1 GB s3gen, runs on CUDA)."""
+    global chatterbox
+    if chatterbox is None:
+        import torch
+        from chatterbox.tts import ChatterboxTTS
+
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        chatterbox = ChatterboxTTS.from_local(os.path.join(_HALE_DATA, "engine", "chatterbox"), device=device)
+    return chatterbox
+
+
+def get_f5():
+    """F5-TTS Indonesian finetune V2 (1.35 GB, zero-shot voice cloning)."""
+    global f5_tts
+    if f5_tts is None:
+        import torch
+        from f5_tts.api import F5TTS
+
+        base = os.path.join(_HALE_DATA, "engine", "f5")
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        f5_tts = F5TTS(
+            model="F5TTS_v1_Base",
+            ckpt_file=os.path.join(base, "f5_tts_indo_v2.pt"),
+            vocab_file=os.path.join(base, "vocab.txt"),
+            device=device,
+        )
+    return f5_tts
+
+
+def get_pipeline(lang: str):
+    from kokoro import KPipeline
+
     if lang not in pipelines:
         pipelines[lang] = KPipeline(lang_code=lang, repo_id="hexgrad/Kokoro-82M")
     return pipelines[lang]
+
+
+def get_supertonic():
+    global supertonic_tts
+    if supertonic_tts is None:
+        from supertonic import TTS
+
+        supertonic_tts = TTS(auto_download=True)
+    return supertonic_tts
+
+
+def supertonic_style(tts, voice: str):
+    if voice not in supertonic_styles:
+        supertonic_styles[voice] = tts.get_voice_style(voice_name=voice)
+    return supertonic_styles[voice]
+
+
+def interpolate_word_index(text, duration):
+    """Derive word timings from word length shares (fallback when alignment fails)."""
+    spans = [(m.start(), m.end(), m.group(0)) for m in re.finditer(r"[^\s]+", text)]
+    total = sum(len(tok) for _, _, tok in spans) or 1
+    words = []
+    clock = 0.0
+    for cs, ce, tok in spans:
+        share = duration * len(tok) / total
+        words.append([round(clock, 3), round(clock + share, 3), cs, ce])
+        clock += share
+    return words, group_sentences(words, text)
+
+
+_fa = None
+_fa_failed = False
+
+
+def get_aligner():
+    """MMS_FA CTC forced aligner (torchaudio bundle, 1.18 GB checkpoint cached)."""
+    global _fa
+    if _fa is None:
+        from torchaudio.pipelines import MMS_FA as bundle
+
+        model = bundle.get_model()
+        model.eval()
+        _fa = (model, bundle.get_tokenizer(), bundle.get_aligner(), bundle.sample_rate)
+    return _fa
+
+
+def align_word_index(audio, rate, text):
+    """Forced alignment: real per-word timestamps for engines that give none.
+
+    Char-length interpolation drifted 499 ms on a 24 s sample; alignment is 60 ms.
+    """
+    import numpy as np
+    import torch
+    import torchaudio
+
+    model, tokenizer, aligner, fa_sr = get_aligner()
+    wav = torch.from_numpy(np.asarray(audio, dtype="float32").reshape(-1))
+    if rate != fa_sr:
+        wav = torchaudio.functional.resample(wav, rate, fa_sr)
+
+    spans = [(m.start(), m.end(), m.group(0)) for m in re.finditer(r"[^\s]+", text)]
+    clean = [(re.sub(r"[^a-z']", "", t.lower()), cs, ce) for cs, ce, t in spans]
+    keep = [(c, cs, ce) for c, cs, ce in clean if c]
+
+    words = [[0.0, 0.0, cs, ce] for _, cs, ce in spans]
+    if not keep:
+        return words, group_sentences(words, text)
+
+    with torch.inference_mode():
+        emission, _ = model(wav.unsqueeze(0))
+    spans_out = aligner(emission[0], tokenizer([c for c, _, _ in keep]))
+    frame_dur = (len(wav) / fa_sr) / emission.shape[1]
+
+    # keep[] maps back to spans[] positionally minus the dropped tokens
+    ki = 0
+    for i, (c, cs, ce) in enumerate(clean):
+        if not c:
+            continue
+        sp = spans_out[ki]
+        ki += 1
+        if sp:
+            words[i] = [round(sp[0].start * frame_dur, 3), round(sp[-1].end * frame_dur, 3), cs, ce]
+
+    # tokens the aligner skipped (numbers, symbols) borrow their neighbour's edge
+    for i, w in enumerate(words):
+        if w[1] <= w[0]:
+            prev_end = words[i - 1][1] if i else 0.0
+            next_start = words[i + 1][0] if i + 1 < len(words) else prev_end
+            end = next_start if next_start > prev_end else prev_end
+            words[i] = [round(prev_end, 3), round(end, 3), w[2], w[3]]
+
+    return words, group_sentences(words, text)
+
+
+def word_times(audio, rate, text, duration):
+    """Best available word timings: alignment first, interpolation last."""
+    global _fa_failed
+    if not _fa_failed:
+        try:
+            return align_word_index(audio, rate, text)
+        except Exception as e:
+            _fa_failed = True
+            print(f"forced alignment unavailable ({type(e).__name__}: {e}); "
+                  f"falling back to char-length interpolation - word times will drift",
+                  flush=True)
+    return interpolate_word_index(text, duration)
 
 
 def build_word_index(results, text):
@@ -66,6 +219,10 @@ def build_word_index(results, text):
         cursor = cstart + len(g)
         base += len(r.audio) / RATE
 
+    return words, group_sentences(words, text)
+
+
+def group_sentences(words, text):
     sentences = []
     group = None
     for w in words:
@@ -74,13 +231,15 @@ def build_word_index(results, text):
         else:
             group[1] = w[1]
             group[3] = w[3]
-        tail = text[w[3]:w[3] + 3]
+        # forced-aligned words keep their punctuation inside char_end while the
+        # Kokoro path ends before it - check both, or a whole page becomes 1 sentence
+        tail = text[w[2]:w[3]] + text[w[3]:w[3] + 3]
         if re.search(r"[.!?]", tail) or w[3] >= len(text.rstrip()):
             sentences.append([group[0], group[1], group[2], group[3]])
             group = None
     if group is not None:
         sentences.append([group[0], group[1], group[2], group[3]])
-    return words, sentences
+    return sentences
 
 
 def watchdog():
@@ -126,23 +285,60 @@ class Handler(BaseHTTPRequestHandler):
             speed = 1.0
         if not text:
             return self._json(400, {"error": "empty text"})
-        lang = "b" if voice.startswith("b") else "a"
         last_request = _time.time()
         try:
             with lock:
-                results = list(get_pipeline(lang)(text, voice=voice, speed=speed))
-                words, sentences = build_word_index(results, text)
+                if _is_supertonic(voice):
+                    tts = get_supertonic()
+                    wav, dur = tts.synthesize(
+                        text,
+                        voice_style=supertonic_style(tts, voice),
+                        lang="id",
+                        speed=speed,
+                    )
+                    audio = wav[0]
+                    rate = tts.sample_rate
+                    words, sentences = word_times(audio, rate, text, float(dur[0]))
+                elif voice == "cb_id":
+                    import torch
+
+                    cb = get_chatterbox()
+                    wav = cb.generate(text, audio_prompt_path=CB_PROMPT)
+                    audio = wav.squeeze().cpu().numpy() if torch.is_tensor(wav) else wav
+                    rate = cb.sr
+                    words, sentences = word_times(audio, rate, text, len(audio) / rate)
+                elif voice in F5_REFS:
+                    ref_file, ref_text = F5_REFS[voice]
+                    f5 = get_f5()
+                    out = os.path.join(_HALE_DATA, "engine", "f5", f"_last_{voice}.wav")
+                    f5.infer(
+                        ref_file=os.path.join(_HALE_DATA, "engine", "f5", ref_file),
+                        ref_text=ref_text,
+                        gen_text=text,
+                        file_wave=out,
+                        nfe_step=32,
+                        speed=speed,
+                    )
+                    audio, rate = sf.read(out, dtype="float32")
+                    words, sentences = word_times(audio, rate, text, len(audio) / rate)
+                else:
+                    import torch
+
+                    lang = "b" if voice.startswith("b") else "a"
+                    results = list(get_pipeline(lang)(text, voice=voice, speed=speed))
+                    words, sentences = build_word_index(results, text)
+                    audio = torch.cat([r.audio for r in results]).numpy() if results else None
+                    rate = RATE
         except Exception as e:
-            return self._json(500, {"error": f"synthesis failed: {e}"})
-        audio = torch.cat([r.audio for r in results]).numpy() if results else None
+            return self._json(500, {"error": f"synthesis failed: {type(e).__name__}: {e}"})
         if audio is None or len(audio) == 0:
             return self._json(500, {"error": "no audio produced"})
         buf = io.BytesIO()
-        sf.write(buf, audio, RATE, format="WAV")
+        sf.write(buf, audio, rate, format="WAV")
         self._json(200, {
             "wav_b64": base64.b64encode(buf.getvalue()).decode(),
-            "sample_rate": RATE,
-            "duration": round(len(audio) / RATE, 3),
+            "sample_rate": rate,
+            "duration": round(len(audio) / rate, 3),
             "words": words,
             "sentences": sentences,
         })

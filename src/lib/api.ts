@@ -140,6 +140,10 @@ export const api = {
       voice,
       speed,
     }),
+  modelsStatus: () =>
+    call<Record<string, { installed: boolean; bytes: number }>>("models_status"),
+  exportBook: (bookId: number, format: "txt" | "docx" | "pdf", dest: string) =>
+    call<string>("export_book", { bookId, format, dest }),
   searchPages: (query: string) => call<SearchHit[]>("search_pages", { query }),
   saveProgress: (chapterId: number, pageId: number, position: number) =>
     call<void>("save_progress", { chapterId, pageId, position }),

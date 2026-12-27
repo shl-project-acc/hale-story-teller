@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react"
-import { BookOpen, ImagePlus, Plus } from "lucide-react"
-import { open } from "@tauri-apps/plugin-dialog"
+import { BookOpen, Download, ImagePlus, Plus } from "lucide-react"
+import { open, save } from "@tauri-apps/plugin-dialog"
 import { convertFileSrc } from "@tauri-apps/api/core"
 import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
@@ -16,6 +16,11 @@ function fmtDuration(seconds: number): string {
   if (seconds <= 0) return "-"
   if (seconds < 60) return `${Math.round(seconds)}s`
   return `${Math.floor(seconds / 60)}m ${Math.round(seconds % 60)}s`
+}
+
+/** Filename-safe book title for export dialogs. */
+function safeName(title: string): string {
+  return title.replace(/[\\/:*?"<>|]/g, "").trim() || "book"
 }
 
 export function BookView({
@@ -235,6 +240,50 @@ export function BookView({
                 }
               >
                 <Plus /> New Chapter
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                className="rounded-full"
+                onClick={(e) =>
+                  openMenu(e, [
+                    {
+                      label: "Export as PDF",
+                      onSelect: () =>
+                        run(async () => {
+                          const dest = await save({
+                            defaultPath: `${safeName(book.title)}.pdf`,
+                            filters: [{ name: "PDF", extensions: ["pdf"] }],
+                          })
+                          if (dest) await api.exportBook(book.id, "pdf", dest)
+                        }),
+                    },
+                    {
+                      label: "Export as DOCX",
+                      onSelect: () =>
+                        run(async () => {
+                          const dest = await save({
+                            defaultPath: `${safeName(book.title)}.docx`,
+                            filters: [{ name: "Word document", extensions: ["docx"] }],
+                          })
+                          if (dest) await api.exportBook(book.id, "docx", dest)
+                        }),
+                    },
+                    {
+                      label: "Export as TXT",
+                      onSelect: () =>
+                        run(async () => {
+                          const dest = await save({
+                            defaultPath: `${safeName(book.title)}.txt`,
+                            filters: [{ name: "Plain text", extensions: ["txt"] }],
+                          })
+                          if (dest) await api.exportBook(book.id, "txt", dest)
+                        }),
+                    },
+                  ])
+                }
+              >
+                <Download /> Export
               </Button>
             </div>
           </div>

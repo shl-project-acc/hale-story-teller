@@ -28,10 +28,70 @@ export const VOICES = [
   "bm_fable",
   "bm_george",
   "bm_lewis",
+  "F1",
+  "F2",
+  "F3",
+  "F4",
+  "F5",
+  "M1",
+  "M2",
+  "M3",
+  "M4",
+  "M5",
+  "cb_id",
+  "f5_id_f",
+  "f5_id_m",
+] as const;
+
+/** Human labels for the voices that are not Kokoro codes. */
+export const VOICE_LABELS: Record<string, string> = {
+  cb_id: "Chatterbox ID",
+  f5_id_f: "F5-TTS ID (F)",
+  f5_id_m: "F5-TTS ID (M)",
+};
+
+/** Which engine serves a voice key. */
+export function voiceEngine(voice: string): "kokoro" | "supertonic" | "chatterbox" | "f5" {
+  if (/^[FM][1-5]$/.test(voice)) return "supertonic";
+  if (voice === "cb_id") return "chatterbox";
+  if (voice.startsWith("f5_id")) return "f5";
+  return "kokoro";
+}
+
+/** TTS model managers shown in Settings, in engine order. */
+export const MODELS = [
+  {
+    id: "kokoro",
+    name: "Kokoro 82M",
+    detail: "English-first, real word timings, 24 kHz",
+    size: "365 MB",
+    voices: "af_*, am_*, bf_*, bm_*",
+  },
+  {
+    id: "supertonic",
+    name: "Supertonic 3",
+    detail: "31 languages (Indonesian via lang=id), ONNX CPU, 44.1 kHz",
+    size: "385 MB",
+    voices: "F1-F5, M1-M5",
+  },
+  {
+    id: "chatterbox",
+    name: "Chatterbox Indonesian",
+    detail: "Fine-tune Bahasa Indonesia, voice cloning via audio prompt, CUDA",
+    size: "3.0 GB",
+    voices: "cb_id",
+  },
+  {
+    id: "f5",
+    name: "F5-TTS Indonesian V2",
+    detail: "Zero-shot cloning, 131 h Indonesian data, CUDA",
+    size: "1.7 GB",
+    voices: "f5_id_f, f5_id_m",
+  },
 ] as const;
 
 export const DEFAULT_SETTINGS = {
-  voice: "af_heart",
+  voice: "F1",
   speed: 1,
   readerFontSize: 17.5,
   readerFontFamily: "georgia",

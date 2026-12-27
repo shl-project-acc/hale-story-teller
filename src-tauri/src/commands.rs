@@ -422,6 +422,67 @@ pub fn tts_status(state: State<AppState>) -> Result<serde_json::Value, String> {
     }))
 }
 
+/// Which TTS model directories are present on disk, with their sizes.
+#[tauri::command]
+pub fn models_status(state: State<AppState>) -> Result<serde_json::Value, String> {
+    let root = data_root(&state)?;
+    let engine = root.join("engine");
+    let spec = [
+        ("kokoro", vec!["hf"]),
+        ("supertonic", vec!["supertonic"]),
+        ("chatterbox", vec!["chatterbox"]),
+        ("f5", vec!["f5"]),
+    ];
+    let mut out = serde_json::Map::new();
+    for (name, dirs) in spec {
+        let mut bytes = 0u64;
+        let mut installed = false;
+        for dir in dirs {
+            let path = engine.join(dir);
+            if path.is_dir() {
+                installed = true;
+                bytes += dir_size(&path);
+            }
+        }
+        out.insert(
+            name.to_string(),
+            json!({ "installed": installed, "bytes": bytes }),
+        );
+    }
+    Ok(json!(out))
+}
+
+fn dir_size(path: &Path) -> u64 {
+    let mut total = 0;
+    if let Ok(entries) = std::fs::read_dir(path) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                total += dir_size(&p);
+            } else if let Ok(meta) = entry.metadata() {
+                total += meta.len();
+            }
+        }
+    }
+    total
+}
+
+#[tauri::command]
+pub fn export_book(
+    state: State<AppState>,
+    book_id: i64,
+    format: String,
+    dest: String,
+) -> Result<String, String> {
+    if dest.trim().is_empty() {
+        return Err("Export path is empty.".into());
+    }
+    let path = PathBuf::from(dest.trim());
+    let guard = state.db.lock().map_err(|e| e.to_string())?;
+    let conn = guard.as_ref().ok_or_else(|| DATA_ROOT_ERR.to_string())?;
+    crate::export::run(conn, book_id, &format, &path)
+}
+
 #[tauri::command]
 pub fn tts_provision(app: AppHandle, state: State<AppState>) -> Result<(), String> {
     let root = data_root(&state)?;

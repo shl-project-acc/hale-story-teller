@@ -1,5 +1,6 @@
 mod commands;
 mod db;
+mod export;
 mod mcp;
 mod models;
 mod tts;
@@ -100,6 +101,8 @@ pub fn run() {
             commands::tts_status,
             commands::tts_provision,
             commands::tts_generate,
+            commands::models_status,
+            commands::export_book,
             commands::search_pages,
             commands::save_progress,
             commands::get_progress,
