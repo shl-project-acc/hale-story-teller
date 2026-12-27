@@ -21,6 +21,37 @@ import type { View } from "@/lib/nav"
 /** Cross-navigation intent (ReaderView remounts per page via key={view.pageId}). */
 let pendingAuto: "play" | "gen" | null = null
 
+/** Render *javanese* spans as italics in page text without a markdown dependency. */
+function renderInline(text: string) {
+  if (!text.includes("*")) return text
+  return text.split(/(\*[^*\n]+\*)/g).map((part, i) =>
+    part.length > 2 && part.startsWith("*") && part.endsWith("*") ? (
+      <em key={i}>{part.slice(1, -1)}</em>
+    ) : (
+      <Fragment key={i}>{part}</Fragment>
+    ),
+  )
+}
+
+/** Stored page text -> clipboard HTML, so paste into Word/web keeps the italics. */
+function textToClipboardHtml(text: string) {
+  const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+  const inline = (p: string) =>
+    p
+      .split(/(\*[^*\n]+\*)/g)
+      .map((part) =>
+        part.length > 2 && part.startsWith("*") && part.endsWith("*")
+          ? `<em>${esc(part.slice(1, -1))}</em>`
+          : esc(part),
+      )
+      .join("")
+  return text
+    .split(/\n\s*\n/)
+    .filter((p) => p.trim())
+    .map((p) => `<p>${inline(p.trim())}</p>`)
+    .join("")
+}
+
 export function ReaderView({
   view,
   navigate,
@@ -567,9 +598,23 @@ export function ReaderView({
   // ref, and it must point at the real function before the first call.
   generateRef.current = generate
 
-  const copy = () => {
+  const copy = async () => {
     if (!page) return
-    navigator.clipboard?.writeText(page.text)
+    const plain = page.text.replace(/\*/g, "")
+    try {
+      if (typeof ClipboardItem !== "undefined" && navigator.clipboard?.write) {
+        await navigator.clipboard.write([
+          new ClipboardItem({
+            "text/html": new Blob([textToClipboardHtml(page.text)], { type: "text/html" }),
+            "text/plain": new Blob([plain], { type: "text/plain" }),
+          }),
+        ])
+      } else {
+        await navigator.clipboard?.writeText(plain)
+      }
+    } catch {
+      navigator.clipboard?.writeText(plain)
+    }
     setToast("Copied to clipboard")
     if (toastTimer.current) clearTimeout(toastTimer.current)
     toastTimer.current = setTimeout(() => setToast(""), 1400)
@@ -818,7 +863,7 @@ export function ReaderView({
                 >
                   {para.segs.map((seg) =>
                     seg.unit < 0 ? (
-                      <Fragment key={seg.key}>{seg.text}</Fragment>
+                      <Fragment key={seg.key}>{renderInline(seg.text)}</Fragment>
                     ) : (
                       <span
                         key={seg.key}
@@ -832,7 +877,7 @@ export function ReaderView({
                             "bg-[var(--hst-hl)] text-foreground",
                         )}
                       >
-                        {seg.text}
+                        {renderInline(seg.text)}
                       </span>
                     ),
                   )}
@@ -936,7 +981,7 @@ export function ReaderView({
                     key={i}
                     className="block indent-[1.4em] [&:not(:first-child)]:mt-[0.45em] whitespace-pre-wrap"
                   >
-                    {para}
+                    {renderInline(para)}
                   </span>
                 ))}
               </p>
