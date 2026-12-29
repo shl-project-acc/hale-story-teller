@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use base64::Engine as _;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
 use serde_json::json;
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -604,22 +604,18 @@ pub fn save_page_audio_impl(
     // Unique filename per generation: overwriting the same WAV while the WebView
     // <audio> element still holds it open fails (Windows file lock) and leaves
     // stale/corrupt audio behind. A new path forces the element to reload.
-    let old_path: Option<String> = with_db(state, |c| {
-        c.query_row("SELECT audio_path FROM pages WHERE id = ?1", [page_id], |r| {
-            r.get::<_, Option<String>>(0)
-        })
-        .optional()
-        .map(|o| o.flatten())
-    })?;
+    //
+    // The previous WAV is NOT deleted here. A regenerate while the old audio is
+    // loaded leaves the <audio> element and the store pointing at the old path
+    // for a moment; removing the file under them surfaces as "Audio file not
+    // found" for a page whose new narration is perfectly fine. Orphans are swept
+    // at the next launch by cleanup_orphan_audio.
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let dest = dir.join(format!("{page_id}-{stamp}.wav"));
     std::fs::write(&dest, &bytes).map_err(|e| format!("cannot write audio file: {e}"))?;
-    if let Some(old) = old_path.filter(|p| !p.is_empty()) {
-        let _ = std::fs::remove_file(old); // best-effort cleanup; lock-safe to skip
-    }
     let path_str = dest.to_string_lossy().into_owned();
     with_db(state, |c| {
         c.execute(
@@ -638,6 +634,59 @@ pub fn reset_page_audio(state: State<AppState>, id: i64) -> Result<(), String> {
         let _ = std::fs::remove_file(old_path);
     }
     Ok(())
+}
+
+/// Remove WAVs under <root>/audio that no page references any more (previous
+/// generations, pages cleared or deleted while the app was closed). Runs once
+/// at startup, never while the WebView is playing: the UI holds the previous
+/// audio path for a moment after a regenerate, so deleting during a session is
+/// what produced the phantom "Audio file not found" dialog.
+pub fn cleanup_orphan_audio(root: &Path, conn: &Connection) -> Result<u64, String> {
+    let audio_dir = root.join("audio");
+    if !audio_dir.is_dir() {
+        return Ok(0);
+    }
+    let mut stmt = conn
+        .prepare("SELECT audio_path FROM pages WHERE audio_path IS NOT NULL AND audio_path <> ''")
+        .map_err(|e| e.to_string())?;
+    let keep: std::collections::HashSet<String> = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(|e| e.to_string())?
+        .filter_map(|r| r.ok())
+        .map(|p| p.replace('/', "\\").to_lowercase())
+        .collect();
+    let mut removed = 0u64;
+    let books = std::fs::read_dir(&audio_dir).map_err(|e| e.to_string())?;
+    for book in books.flatten() {
+        let book_dir = book.path();
+        if !book_dir.is_dir() {
+            continue;
+        }
+        let files = match std::fs::read_dir(&book_dir) {
+            Ok(f) => f,
+            Err(_) => continue,
+        };
+        for f in files.flatten() {
+            let file = f.path();
+            let is_wav = file
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("wav"))
+                == Some(true);
+            if !is_wav {
+                continue;
+            }
+            let key = file.to_string_lossy().replace('/', "\\").to_lowercase();
+            if keep.contains(&key) {
+                continue;
+            }
+            if std::fs::remove_file(&file).is_ok() {
+                removed += 1;
+            }
+        }
+        let _ = std::fs::remove_dir(&book_dir); // only drops it when empty
+    }
+    Ok(removed)
 }
 
 #[tauri::command]
@@ -954,11 +1003,21 @@ mod tests {
         let out = save_page_audio_impl(&state, book, page, b64.clone()).unwrap();
         assert!(out.starts_with(root.join("audio").join(book.to_string()).to_str().unwrap()));
         assert!(PathBuf::from(&out).is_file());
-        // Regenerating writes a NEW file (no overwrite lock) and removes the old one.
+        // Regenerating writes a NEW file (no overwrite lock) but KEEPS the old
+        // one: the <audio> element may still point at it until the store refresh.
         let out2 = save_page_audio_impl(&state, book, page, b64).unwrap();
         assert_ne!(out, out2);
         assert!(PathBuf::from(&out2).is_file());
+        assert!(PathBuf::from(&out).is_file());
+
+        // The orphan sweep (startup only) drops the previous generation.
+        {
+            let guard = state.db.lock().unwrap();
+            let removed = cleanup_orphan_audio(&root, guard.as_ref().unwrap()).unwrap();
+            assert_eq!(removed, 1);
+        }
         assert!(!PathBuf::from(&out).is_file());
+        assert!(PathBuf::from(&out2).is_file());
         let pages = db::list_pages(state.db.lock().unwrap().as_ref().unwrap(), ch).unwrap();
         assert_eq!(pages[0].status, "ready");
         assert_eq!(pages[0].audio_path.as_deref(), Some(out2.as_str()));

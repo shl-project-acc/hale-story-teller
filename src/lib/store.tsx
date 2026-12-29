@@ -45,6 +45,12 @@ interface LibraryContextValue {
   deleteChapter: (id: number) => Promise<void>;
   addPage: (chapterId: number, title?: string, text?: string) => Promise<Page>;
   deletePage: (id: number) => Promise<void>;
+  /** Drop one page's narration (audio file + timings) - the page falls back to draft. */
+  resetPageAudio: (pageId: number) => Promise<void>;
+  /** Drop narration for many pages with one reload at the end. */
+  resetAudioBulk: (pageIds: number[]) => Promise<void>;
+  /** Delete many chapters (pages cascade) with one reload at the end. */
+  deleteChaptersBulk: (ids: number[]) => Promise<void>;
   updatePageText: (id: number, text: string) => Promise<void>;
   updatePageTitle: (id: number, title: string) => Promise<void>;
   setCover: (bookId: number, srcPath: string) => Promise<void>;
@@ -287,6 +293,39 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     [reload],
   );
 
+  /** Drop one page's narration (audio file + timings) - the page falls back to draft. */
+  const resetPageAudio = useCallback(
+    async (id: number) => {
+      await api.resetPageAudio(id);
+      wordsCache.delete(id);
+      sentencesCache.delete(id);
+      await reload();
+    },
+    [reload],
+  );
+
+  /** Same reset for many pages with a single reload at the end (bulk chapter ops). */
+  const resetAudioBulk = useCallback(
+    async (ids: number[]) => {
+      for (const id of ids) {
+        await api.resetPageAudio(id);
+        wordsCache.delete(id);
+        sentencesCache.delete(id);
+      }
+      await reload();
+    },
+    [reload],
+  );
+
+  /** Delete many chapters (pages cascade) with a single reload at the end. */
+  const deleteChaptersBulk = useCallback(
+    async (ids: number[]) => {
+      for (const id of ids) await api.deleteChapter(id);
+      await reload();
+    },
+    [reload],
+  );
+
   const updatePageText = useCallback(async (id: number, text: string) => {
     await api.updatePageText(id, text);
     setPages((prev) => prev.map((p) => (p.id === id ? { ...p, text } : p)));
@@ -377,6 +416,9 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
           deleteChapter,
           addPage,
           deletePage,
+          resetPageAudio,
+          resetAudioBulk,
+          deleteChaptersBulk,
           updatePageText,
           updatePageTitle,
           setCover,
@@ -408,6 +450,9 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
           deleteChapter,
           addPage,
           deletePage,
+          resetPageAudio,
+          resetAudioBulk,
+          deleteChaptersBulk,
           updatePageText,
           updatePageTitle,
           setCover,

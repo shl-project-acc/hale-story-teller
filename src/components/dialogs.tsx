@@ -489,3 +489,82 @@ export function ErrorDialog({
     </Dialog>
   )
 }
+
+export type BulkAction = "chapters" | "audio" | "both"
+
+/** Bulk chapter action picker: chapters only, audio only, or both - each outcome
+ * spelled out so nobody has to guess what the destructive button removes. */
+export function BulkDeleteDialog({
+  open,
+  onOpenChange,
+  chapters,
+  narratedPages,
+  onPick,
+}: {
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  chapters: number
+  narratedPages: number
+  onPick: (action: BulkAction) => void
+}) {
+  const pick = (action: BulkAction) => {
+    onPick(action)
+    onOpenChange(false)
+  }
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-md">
+        <DialogHeader>
+          <DialogTitle>
+            {chapters} selected {chapters === 1 ? "chapter" : "chapters"}
+          </DialogTitle>
+          <DialogDescription>
+            {narratedPages > 0
+              ? `${narratedPages} ${narratedPages === 1 ? "page has" : "pages have"} generated audio. Choose what to remove.`
+              : "The selected chapters have no generated audio. Choose what to remove."}
+          </DialogDescription>
+        </DialogHeader>
+        <div className="flex flex-col gap-2">
+          <Button
+            variant="outline"
+            className="h-auto w-full flex-col items-start gap-0.5 whitespace-normal rounded-lg px-4 py-3 text-left"
+            onClick={() => pick("chapters")}
+          >
+            <span className="text-sm font-medium">Delete chapters only</span>
+            <span className="text-xs font-normal text-muted-foreground">
+              Deletes the selected chapters and their pages. Their audio files stay on disk
+              until the next app start.
+            </span>
+          </Button>
+          <Button
+            variant="outline"
+            disabled={narratedPages === 0}
+            className="h-auto w-full flex-col items-start gap-0.5 whitespace-normal rounded-lg px-4 py-3 text-left"
+            onClick={() => pick("audio")}
+          >
+            <span className="text-sm font-medium">Delete audio only</span>
+            <span className="text-xs font-normal text-muted-foreground">
+              Keeps the chapters and their text. Removes the generated audio files and timings
+              so the pages return to draft.
+            </span>
+          </Button>
+          <Button
+            variant="destructive"
+            className="h-auto w-full flex-col items-start gap-0.5 whitespace-normal rounded-lg px-4 py-3 text-left"
+            onClick={() => pick("both")}
+          >
+            <span className="text-sm font-medium">Delete chapters and audio</span>
+            <span className="text-xs font-normal opacity-80">
+              Deletes the selected chapters, their pages and their generated audio files now.
+            </span>
+          </Button>
+        </div>
+        <DialogFooter>
+          <Button variant="ghost" className="rounded-full" onClick={() => onOpenChange(false)}>
+            Cancel
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}

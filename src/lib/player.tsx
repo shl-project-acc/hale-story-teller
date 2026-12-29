@@ -27,6 +27,7 @@ import {
 } from "lucide-react"
 import { api } from "./api"
 import { useLibrary } from "./store"
+import { fmtTime } from "./story"
 import { Hint } from "@/components/inline"
 import { Button } from "@/components/ui/button"
 import { Slider } from "@/components/ui/slider"
@@ -54,6 +55,12 @@ export interface GenState {
   run: () => void
 }
 
+export interface PlayerError {
+  message: string
+  /** Filesystem path of the resource the element failed on (null when unknown). */
+  path: string | null
+}
+
 interface PlayerCtx {
   page: PlayerPage | null
   playing: boolean
@@ -74,7 +81,7 @@ interface PlayerCtx {
   el: () => HTMLAudioElement | null
   /** Register end-of-audio + error handlers (reader auto-advance / missing file). */
   onEnded: (fn: (() => void) | null) => void
-  onError: (fn: ((msg: string) => void) | null) => void
+  onError: (fn: ((err: PlayerError) => void) | null) => void
   /** Generation state published by the reader for the shared bar. */
   gen: GenState | null
   setGen: (g: GenState | null) => void
@@ -100,7 +107,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const pendingPlay = useRef(false)
   const pendingAt = useRef(0)
   const onEndedRef = useRef<(() => void) | null>(null)
-  const onErrorRef = useRef<((msg: string) => void) | null>(null)
+  const onErrorRef = useRef<((err: PlayerError) => void) | null>(null)
+  /** URL last handed to the element: an error for anything else is a stale load. */
+  const expectedSrc = useRef("")
+  /** One silent retry per source, so a dropped load does not pop the dialog. */
+  const retryUsed = useRef(false)
 
   // Apply volume/muted imperatively (media props are not reactive in React).
   useEffect(() => {
@@ -140,7 +151,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       loadedPath.current = p.audioPath
       pendingPlay.current = !!opts?.autoplay
       pendingAt.current = opts?.at ?? 0
-      a.src = convertFileSrc(p.audioPath)
+      expectedSrc.current = convertFileSrc(p.audioPath)
+      retryUsed.current = false
+      a.src = expectedSrc.current
       a.load()
     },
     [],
@@ -155,15 +168,25 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const play = useCallback(() => {
     const a = audioRef.current
     if (!a) return
-    a.play().catch(() => {
-      // play() can reject when the element is mid-seek or empty. Recover once:
-      // reload the current source, then retry; anything else surfaces as an error.
-      if (loadedPath.current) {
-        a.src = convertFileSrc(loadedPath.current)
+    a.play().catch((err: unknown) => {
+      // play() can reject when the element is mid-seek or empty. Recover once by
+      // reloading the CURRENT source (never a stale one), then report if it fails.
+      if (loadedPath.current && !retryUsed.current) {
+        retryUsed.current = true
+        expectedSrc.current = convertFileSrc(loadedPath.current)
+        a.src = expectedSrc.current
         a.load()
-        a.play().catch((err) => onErrorRef.current?.(err instanceof Error ? err.message : String(err)))
+        a.play().catch(() =>
+          onErrorRef.current?.({
+            message: `Audio could not start: ${err instanceof Error ? err.message : String(err)}`,
+            path: loadedPath.current || null,
+          }),
+        )
       } else {
-        onErrorRef.current?.("Audio element is not loaded - reopen the page to restore playback")
+        onErrorRef.current?.({
+          message: "Audio element is not loaded - reopen the page to restore playback",
+          path: null,
+        })
       }
     })
   }, [])
@@ -183,7 +206,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const onEnded = useCallback((fn: (() => void) | null) => {
     onEndedRef.current = fn
   }, [])
-  const onError = useCallback((fn: ((msg: string) => void) | null) => {
+  const onError = useCallback((fn: ((err: PlayerError) => void) | null) => {
     onErrorRef.current = fn
   }, [])
 
@@ -239,9 +262,37 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           setPlaying(false)
           onEndedRef.current?.()
         }}
-        onError={() => {
-          const el = audioRef.current
-          onErrorRef.current?.(`Audio file not found: ${el?.src ?? "(unknown)"}`)
+        onError={(e) => {
+          const el = e.currentTarget
+          const err = el.error
+          // Aborted loads (src swapped mid-flight) are not failures.
+          if (!err || err.code === MediaError.MEDIA_ERR_ABORTED) return
+          // An error for a source we already replaced belongs to the previous load.
+          if (expectedSrc.current && el.src !== expectedSrc.current) return
+          if (!retryUsed.current && loadedPath.current) {
+            // One silent retry: WebView2 can drop a load while a regeneration is
+            // still writing the file or the media pipeline is busy.
+            retryUsed.current = true
+            const url = convertFileSrc(loadedPath.current)
+            window.setTimeout(() => {
+              const a = audioRef.current
+              if (!a) return
+              expectedSrc.current = url
+              a.src = url
+              a.load()
+            }, 300)
+            return
+          }
+          const reason =
+            err.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED
+              ? "Audio file not found or unreadable"
+              : err.code === MediaError.MEDIA_ERR_DECODE
+                ? "Audio file is corrupt and cannot be decoded"
+                : "Audio file could not be loaded"
+          onErrorRef.current?.({
+            message: `${reason}: ${el.src || "(unknown)"}`,
+            path: loadedPath.current || null,
+          })
         }}
       />
     </Ctx.Provider>
@@ -260,6 +311,23 @@ export function PlayerBar({
   const { books, chapters, pages } = useLibrary()
   const [now, setNow] = useState(0)
   const [scrub, setScrub] = useState<number | null>(null)
+  // Collapsed = the bar shrinks to a slim strip (title + time + Expand) so it
+  // stops covering the reading column. Persisted: the preference survives restarts.
+  const [collapsed, setCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("hst.player.collapsed") === "1"
+    } catch {
+      return false
+    }
+  })
+  const setCollapsedPersisted = (v: boolean) => {
+    setCollapsed(v)
+    try {
+      localStorage.setItem("hst.player.collapsed", v ? "1" : "0")
+    } catch {
+      /* persistence is best-effort */
+    }
+  }
   const nowRef = useRef(0)
   const scrubRef = useRef<number | null>(null)
   const appliedSeek = useRef(0)
@@ -308,6 +376,25 @@ export function PlayerBar({
   const next = idx >= 0 && idx < flat.length - 1 ? flat[idx + 1] : null
   const duration = player.duration
   const gen = player.gen
+
+  if (collapsed) {
+    return (
+      <div className="flex shrink-0 items-center gap-3 border-t bg-card px-6 py-1.5 text-xs">
+        <span className="min-w-0 truncate font-medium">{page.title}</span>
+        <span className="shrink-0 tabular-nums text-muted-foreground">
+          {fmtTime(now)} / {fmtTime(duration)}
+        </span>
+        <Button
+          variant="ghost"
+          size="sm"
+          className="ml-auto h-7 shrink-0 rounded-full px-3 text-xs"
+          onClick={() => setCollapsedPersisted(false)}
+        >
+          Expand player
+        </Button>
+      </div>
+    )
+  }
 
   return (
     <div className="flex shrink-0 items-center gap-3 border-t bg-card px-6 py-3">
@@ -496,6 +583,14 @@ export function PlayerBar({
           )}
         </>
       )}
+      <Button
+        variant="ghost"
+        size="sm"
+        className="h-7 shrink-0 rounded-full px-3 text-xs text-muted-foreground"
+        onClick={() => setCollapsedPersisted(true)}
+      >
+        Collapse player
+      </Button>
     </div>
   )
 }

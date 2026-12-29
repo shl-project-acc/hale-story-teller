@@ -164,6 +164,13 @@ fn restore_data_root(app: &tauri::App, root: &std::path::Path) -> Result<(), Str
     app.asset_protocol_scope()
         .allow_directory(root, true)
         .map_err(|e| format!("cannot grant asset access: {e}"))?;
+    // Startup-only sweep: previous generations orphaned by regenerate/clear. Safe
+    // here because no <audio> element is holding a path yet.
+    match commands::cleanup_orphan_audio(root, &conn) {
+        Ok(0) => {}
+        Ok(n) => eprintln!("audio cleanup: removed {n} orphan wav(s)"),
+        Err(e) => eprintln!("audio cleanup skipped: {e}"),
+    }
     let state = app.state::<AppState>();
     *state.db.lock().map_err(|e| e.to_string())? = Some(conn);
     *state.data_root.lock().map_err(|e| e.to_string())? = Some(root.to_path_buf());

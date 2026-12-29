@@ -8,7 +8,7 @@ import { BookCover } from "@/components/BookCover"
 import { Hint, InlineRename, useContextMenu } from "@/components/inline"
 import { exportChapterZipFlow, exportPageZipFlow, useExportFlows } from "@/lib/export"
 import { PromptDialog } from "@/components/PromptDialog"
-import { ConfirmDialog, ErrorDialog, ExportDoneDialog, ExportingToast, CharacterDialog } from "@/components/dialogs"
+import { ConfirmDialog, ErrorDialog, ExportDoneDialog, ExportingToast, CharacterDialog, BulkDeleteDialog, type BulkAction } from "@/components/dialogs"
 import { api } from "@/lib/api"
 import { useLibrary } from "@/lib/store"
 import { cn } from "@/lib/utils"
@@ -40,6 +40,8 @@ export function BookView({
     addPage,
     deleteChapter,
     deletePage,
+    deleteChaptersBulk,
+    resetAudioBulk,
     updateBookTitle,
     updateBookDescription,
     updateChapterTitle,
@@ -55,6 +57,11 @@ export function BookView({
   /** Chapter id that should open in rename mode right after creation. */
   const [pendingRename, setPendingRename] = useState<number | null>(null)
   const [selectedId, setSelectedId] = useState<number | null>(null)
+  // Bulk selection over the chapter grid: pick chapters -> one dialog with the
+  // three possible outcomes (chapters / audio / both).
+  const [selecting, setSelecting] = useState(false)
+  const [picked, setPicked] = useState<Set<number>>(new Set())
+  const [bulkOpen, setBulkOpen] = useState(false)
   // Characters are book-scoped, loaded lazily for the open book.
   const [characters, setCharacters] = useState<import("@/lib/api").Character[]>([])
   const [editingCharacter, setEditingCharacter] = useState<import("@/lib/api").Character | null>(null)
@@ -93,6 +100,28 @@ export function BookView({
   const bookPages = pages.filter((p) => bookChapters.some((c) => c.id === p.chapter_id))
   const narrated = bookPages.filter((p) => p.status === "ready").length
   const totalDuration = bookPages.reduce((sum, p) => sum + p.duration, 0)
+  const pickedNarrated = pages.filter((p) => picked.has(p.chapter_id) && p.audio_path).length
+
+  const togglePick = (chapterId: number) => {
+    setPicked((prev) => {
+      const next = new Set(prev)
+      if (next.has(chapterId)) next.delete(chapterId)
+      else next.add(chapterId)
+      return next
+    })
+  }
+
+  /** Apply the picked bulk outcome: audio only, chapters only, or both. */
+  const runBulk = (action: BulkAction) => {
+    const chapterIds = [...picked]
+    const pageIds = pages.filter((p) => picked.has(p.chapter_id) && p.audio_path).map((p) => p.id)
+    run(async () => {
+      if (action === "audio" || action === "both") await resetAudioBulk(pageIds)
+      if (action === "chapters" || action === "both") await deleteChaptersBulk(chapterIds)
+      setPicked(new Set())
+      setSelecting(false)
+    })
+  }
 
   const openChapter = (chapterId: number) => {
     const page = pages.filter((p) => p.chapter_id === chapterId).sort((a, b) => a.idx - b.idx)[0]
@@ -302,6 +331,17 @@ export function BookView({
               >
                 <Download /> Export
               </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                className="rounded-full"
+                onClick={() => {
+                  setSelecting((v) => !v)
+                  setPicked(new Set())
+                }}
+              >
+                {selecting ? "Cancel selection" : "Select chapters"}
+              </Button>
             </div>
           </div>
         </div>
@@ -320,8 +360,9 @@ export function BookView({
                   className={cn(
                     "group cursor-pointer rounded-lg border p-4 transition-colors hover:bg-accent/40",
                     selectedId === chapter.id && "border-ring bg-accent/30",
+                    selecting && picked.has(chapter.id) && "border-primary bg-primary/5",
                   )}
-                  onClick={() => setSelectedId(chapter.id)}
+                  onClick={() => (selecting ? togglePick(chapter.id) : setSelectedId(chapter.id))}
                   onContextMenu={(e) =>
                     openMenu(e, [
                       {
@@ -341,6 +382,20 @@ export function BookView({
                         label: "Export as ZIP...",
                         onSelect: () => runExport(chapter.title, () => exportChapterZipFlow(chapter.id, chapter.title)),
                       },
+                      ...(ready > 0
+                        ? [
+                            {
+                              label: "Delete audio",
+                              danger: true,
+                              onSelect: () =>
+                                run(() =>
+                                  resetAudioBulk(
+                                    chapterPages.filter((p) => p.audio_path).map((p) => p.id),
+                                  ),
+                                ),
+                            },
+                          ]
+                        : []),
                       {
                         label: "Delete chapter",
                         danger: true,
@@ -349,6 +404,18 @@ export function BookView({
                     ])
                   }
                 >
+                  {selecting && (
+                    <div className="mb-2 flex items-center gap-2 text-xs text-muted-foreground">
+                      <input
+                        type="checkbox"
+                        readOnly
+                        tabIndex={-1}
+                        checked={picked.has(chapter.id)}
+                        className="pointer-events-none size-4 accent-primary"
+                      />
+                      <span>{picked.has(chapter.id) ? "Selected" : "Click to select"}</span>
+                    </div>
+                  )}
                   <div className="flex items-start justify-between gap-2">
                     <div className="flex min-w-0 items-start gap-3">
                       <Hint label="Change chapter cover">
@@ -423,17 +490,19 @@ export function BookView({
                       <span className="opacity-40">·</span>
                       <span>{ready} narrated</span>
                     </div>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      className="h-7 gap-1.5 rounded-full px-3 text-xs opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100"
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        openChapter(chapter.id)
-                      }}
-                    >
-                      <BookOpen className="size-3.5" /> Open
-                    </Button>
+                    {!selecting && (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="h-7 gap-1.5 rounded-full px-3 text-xs opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          openChapter(chapter.id)
+                        }}
+                      >
+                        <BookOpen className="size-3.5" /> Open
+                      </Button>
+                    )}
                   </div>
                   {chapterPages.length > 0 && (
                     <div className="mt-2 border-t pt-2">
@@ -441,7 +510,11 @@ export function BookView({
                         <div
                           key={p.id}
                           className="group/page flex cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-xs hover:bg-accent"
-                          onClick={() => navigate({ name: "reader", bookId: book.id, chapterId: chapter.id, pageId: p.id })}
+                          onClick={() =>
+                            selecting
+                              ? togglePick(chapter.id)
+                              : navigate({ name: "reader", bookId: book.id, chapterId: chapter.id, pageId: p.id })
+                          }
                           onContextMenu={(e) =>
                             openMenu(e, [
                               {
@@ -466,6 +539,15 @@ export function BookView({
                                 label: "Export as ZIP...",
                                 onSelect: () => runExport(p.title, () => exportPageZipFlow(p.id, p.title)),
                               },
+                              ...(p.audio_path
+                                ? [
+                                    {
+                                      label: "Delete audio",
+                                      danger: true,
+                                      onSelect: () => run(() => resetAudioBulk([p.id])),
+                                    },
+                                  ]
+                                : []),
                               {
                                 label: "Delete page",
                                 danger: true,
@@ -591,6 +673,38 @@ export function BookView({
             </p>
           )}
         </div>
+
+        {selecting && (
+          <div className="sticky bottom-4 z-20 mt-8 flex flex-wrap items-center gap-2 rounded-full border bg-card/95 px-4 py-2 shadow-lg backdrop-blur">
+            <span className="text-sm font-medium">{picked.size} selected</span>
+            <Button
+              variant="ghost"
+              size="sm"
+              className="h-7 rounded-full px-3 text-xs"
+              onClick={() => setPicked(new Set(bookChapters.map((c) => c.id)))}
+            >
+              Select all
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              className="h-7 rounded-full px-3 text-xs"
+              disabled={picked.size === 0}
+              onClick={() => setPicked(new Set())}
+            >
+              Clear
+            </Button>
+            <Button
+              variant="destructive"
+              size="sm"
+              className="ml-auto h-7 rounded-full px-3 text-xs"
+              disabled={picked.size === 0}
+              onClick={() => setBulkOpen(true)}
+            >
+              Delete selected
+            </Button>
+          </div>
+        )}
       </div>
 
       <CharacterDialog
@@ -647,6 +761,13 @@ export function BookView({
       />
 
       <ErrorDialog error={error} onOpenChange={(o) => !o && setError(null)} />
+      <BulkDeleteDialog
+        open={bulkOpen}
+        onOpenChange={setBulkOpen}
+        chapters={picked.size}
+        narratedPages={pickedNarrated}
+        onPick={runBulk}
+      />
       <ExportDoneDialog path={exportedPath} onOpenChange={(o) => !o && setExportedPath(null)} />
       <ExportingToast label={exporting} />
       <PromptDialog

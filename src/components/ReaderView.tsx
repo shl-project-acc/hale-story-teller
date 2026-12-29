@@ -115,6 +115,7 @@ export function ReaderView({
     addPage,
     updatePageText,
     updatePageTitle,
+    resetPageAudio,
     getWords,
     getSentences,
     refresh,
@@ -139,6 +140,8 @@ export function ReaderView({
   const [active, setActive] = useState(-1)
   const [generating, setGenerating] = useState(false)
   const [genProgress, setGenProgress] = useState("")
+  /** Re-entrancy latch: a page may only have one synthesis in flight. */
+  const genBusy = useRef(false)
   /** Audio file on disk vanished (status ready but load failed) -> fall back to Generate. */
   const [audioMissing, setAudioMissing] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -439,9 +442,9 @@ export function ReaderView({
   // end of audio, and the missing-file fallback (status ready but file gone).
   useEffect(() => {
     player.onEnded(() => autoAdvanceRef.current())
-    player.onError((msg) => {
+    player.onError((err) => {
       setAudioMissing(true)
-      setError(msg)
+      setError(err.message)
     })
     return () => {
       player.onEnded(null)
@@ -592,6 +595,10 @@ export function ReaderView({
 
   const generate = async (autoPlay = true) => {
     if (!book || !chapter || !page || !dataRoot) return
+    // One synthesis at a time per page: a second overlapping run would save a
+    // second WAV and leave the first path dangling while the UI still uses it.
+    if (genBusy.current) return
+    genBusy.current = true
     const text = !ready && draftDirty.current ? draft : page.text
     // Regenerate keeps the listening position on the fresh file (no auto-play):
     // the load effect consumes regenResumeRef when the new audio_path lands.
@@ -638,11 +645,27 @@ export function ReaderView({
         genTimer.current = null
       }
       setGenerating(false)
+      genBusy.current = false
     }
   }
   // Assign AFTER the definition: the gen publication's run closure reads this
   // ref, and it must point at the real function before the first call.
   generateRef.current = generate
+
+  // Delete ONLY the generated narration (WAV + timings). The page text stays -
+  // the page drops back to draft so another voice/model can narrate it again.
+  const deleteAudio = () => {
+    if (!page) return
+    player.pause()
+    resetPageAudio(page.id)
+      .then(() => {
+        setAudioMissing(false)
+        setToast("Audio deleted")
+        if (toastTimer.current) clearTimeout(toastTimer.current)
+        toastTimer.current = setTimeout(() => setToast(""), 1400)
+      })
+      .catch((err: unknown) => setError(err instanceof Error ? err.message : String(err)))
+  }
 
   const copy = async () => {
     if (!page) return
@@ -859,6 +882,18 @@ export function ReaderView({
                 }}
               >
                 <Pencil />
+              </Button>
+            </Hint>
+          )}
+          {ready && !editing && (
+            <Hint label="Delete the generated audio (text stays; the page returns to draft)">
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-8 rounded-full px-3 text-xs text-muted-foreground"
+                onClick={deleteAudio}
+              >
+                Delete audio
               </Button>
             </Hint>
           )}
